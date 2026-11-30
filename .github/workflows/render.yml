@@ -7,50 +7,75 @@ on:
 permissions:
   contents: read
 
-# Satu render sekaligus. Job lain tetap aman di antrean D1: runner mengklaim job berikutnya sendiri.
+# Satu antrean per job (bukan satu untuk semua): job clone dibagi ke beberapa runner sekaligus,
+# dan job lain tidak lagi ikut terbatalkan karena antrean tunggal GitHub hanya menyimpan satu run menunggu.
 concurrency:
-  group: tts-render
+  group: tts-render-${{ github.event.client_payload.job_id }}
   cancel-in-progress: false
 
+env:
+  WORKER_URL: ${{ vars.WORKER_URL || 'https://omnivoice-studio.harveymoeid.workers.dev' }}
+  JOB_ID: ${{ github.event.client_payload.job_id }}
+  # Batas runner paralel untuk mode clone (default 4, maks 8). Ubah lewat Settings > Variables > RENDER_SHARDS.
+  RENDER_SHARDS: ${{ vars.RENDER_SHARDS }}
+
 jobs:
-  render:
+  # 1) Klaim job, hitung potongan teks, tentukan jumlah runner. Ringan (tanpa model).
+  plan:
     runs-on: ubuntu-latest
-    timeout-minutes: 350
-    env:
-      WORKER_URL: ${{ vars.WORKER_URL || 'https://omnivoice-studio.harveymoeid.workers.dev' }}
-      JOB_ID: ${{ github.event.client_payload.job_id }}
+    timeout-minutes: 10
+    outputs:
+      shards: ${{ steps.plan.outputs.shards }}
+      nshards: ${{ steps.plan.outputs.nshards }}
+      whisper: ${{ steps.plan.outputs.whisper }}
     steps:
       - uses: actions/checkout@v7
-
-      # Model Whisper (~1,6 GB) hanya dipakai bila job clone tidak punya transkrip referensi.
-      # Cek input job lebih dulu agar cache-nya tidak dipulihkan di setiap run.
-      # Bila pengecekan gagal, anggap perlu (perilaku lama).
-      - name: Cek apakah Whisper dibutuhkan
-        id: asr
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.11'
+      - name: Rencana render
+        id: plan
+        env:
+          JOB_TOKEN: ${{ secrets.JOB_TOKEN }}
+        run: python scripts/render.py --stage plan
+      - name: Tandai gagal bila runner mati atau dibatalkan
+        if: failure() || cancelled()
         env:
           JOB_TOKEN: ${{ secrets.JOB_TOKEN }}
         run: |
-          NEED=true
-          if [ -n "$JOB_ID" ]; then
-            BODY=$(curl -fsS --retry 3 --max-time 30 -H "Authorization: Bearer $JOB_TOKEN" "$WORKER_URL/api/internal/jobs/$JOB_ID/input" || true)
-            NEED=$(printf '%s' "$BODY" | python3 -c 'import sys, json
-          try:
-              d = json.load(sys.stdin)
-              print("true" if d.get("mode") == "clone" and not str(d.get("ref_text") or "").strip() else "false")
-          except Exception:
-              print("true")')
-          fi
-          echo "Whisper dibutuhkan: $NEED"
-          echo "needed=$NEED" >> "$GITHUB_OUTPUT"
+          curl -sS -X POST "$WORKER_URL/api/internal/fail-running" \
+            -H "Authorization: Bearer $JOB_TOKEN" -H 'Content-Type: application/json' \
+            -d "{\"error\":\"Render gagal atau dibatalkan (lihat log Actions)\",\"job_id\":\"$JOB_ID\",\"scope\":\"job\"}" || true
 
+  # 2) Render potongan selang-seling di beberapa runner bersamaan.
+  shard:
+    needs: plan
+    if: needs.plan.outputs.nshards != '0'
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: true
+      matrix:
+        shard: ${{ fromJSON(needs.plan.outputs.shards) }}
+    steps:
+      - uses: actions/checkout@v7
+
+      # Whisper (~1,6 GB) hanya bila clone tanpa transkrip referensi; hasil cek dari tahap plan.
       - uses: ./.github/actions/setup-tts
         with:
-          whisper: ${{ steps.asr.outputs.needed }}
+          whisper: ${{ needs.plan.outputs.whisper }}
 
-      - name: Render
+      - name: Render bagian ${{ matrix.shard }}
         env:
           JOB_TOKEN: ${{ secrets.JOB_TOKEN }}
-        run: python scripts/render.py
+        run: python scripts/render.py --stage shard --shard ${{ matrix.shard }} --shards ${{ needs.plan.outputs.nshards }} --parts parts
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: part-${{ matrix.shard }}
+          path: parts/
+          retention-days: 1
+          if-no-files-found: error
 
       - name: Tandai gagal bila runner mati atau dibatalkan
         if: failure() || cancelled()
@@ -59,4 +84,45 @@ jobs:
         run: |
           curl -sS -X POST "$WORKER_URL/api/internal/fail-running" \
             -H "Authorization: Bearer $JOB_TOKEN" -H 'Content-Type: application/json' \
-            -d "{\"error\":\"Render gagal atau dibatalkan (lihat log Actions)\",\"job_id\":\"$JOB_ID\"}" || true
+            -d "{\"error\":\"Render gagal atau dibatalkan (lihat log Actions)\",\"job_id\":\"$JOB_ID\",\"scope\":\"job\"}" || true
+
+  # 3) Gabungkan semua potongan (ffmpeg saja, tanpa torch), unggah hasil, tandai selesai.
+  finalize:
+    needs: [plan, shard]
+    if: needs.plan.outputs.nshards != '0'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.11'
+
+      - name: ffmpeg
+        run: |
+          if ! command -v ffmpeg >/dev/null 2>&1 || ! command -v ffprobe >/dev/null 2>&1; then
+            sudo apt-get install -y -qq --no-install-recommends ffmpeg || {
+              sudo apt-get update -qq
+              sudo apt-get install -y -qq --no-install-recommends ffmpeg
+            }
+          fi
+
+      - uses: actions/download-artifact@v5
+        with:
+          pattern: part-*
+          path: parts
+          merge-multiple: true
+
+      - name: Gabungkan dan unggah
+        env:
+          JOB_TOKEN: ${{ secrets.JOB_TOKEN }}
+        run: python scripts/render.py --stage finalize --shards ${{ needs.plan.outputs.nshards }} --parts parts
+
+      - name: Tandai gagal bila runner mati atau dibatalkan
+        if: failure() || cancelled()
+        env:
+          JOB_TOKEN: ${{ secrets.JOB_TOKEN }}
+        run: |
+          curl -sS -X POST "$WORKER_URL/api/internal/fail-running" \
+            -H "Authorization: Bearer $JOB_TOKEN" -H 'Content-Type: application/json' \
+            -d "{\"error\":\"Render gagal atau dibatalkan (lihat log Actions)\",\"job_id\":\"$JOB_ID\",\"scope\":\"job\"}" || true

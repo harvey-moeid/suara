@@ -28,6 +28,11 @@ jobs:
       - name: Jalankan uji normalisasi
         run: python scripts/test_normalize.py
 
+      - name: Uji render paralel (tanpa model)
+        run: |
+          sudo apt-get install -y -qq --no-install-recommends ffmpeg || { sudo apt-get update -qq; sudo apt-get install -y -qq --no-install-recommends ffmpeg; }
+          python scripts/test_shard.py
+
   web-worker:
     name: Build web dan cek tipe Worker
     runs-on: ubuntu-latest
