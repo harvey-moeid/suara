@@ -22,7 +22,30 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      # Model Whisper (~1,6 GB) hanya dipakai bila job clone tidak punya transkrip referensi.
+      # Cek input job lebih dulu agar cache-nya tidak dipulihkan di setiap run.
+      # Bila pengecekan gagal, anggap perlu (perilaku lama).
+      - name: Cek apakah Whisper dibutuhkan
+        id: asr
+        env:
+          JOB_TOKEN: ${{ secrets.JOB_TOKEN }}
+        run: |
+          NEED=true
+          if [ -n "$JOB_ID" ]; then
+            BODY=$(curl -fsS --retry 3 --max-time 30 -H "Authorization: Bearer $JOB_TOKEN" "$WORKER_URL/api/internal/jobs/$JOB_ID/input" || true)
+            NEED=$(printf '%s' "$BODY" | python3 -c 'import sys, json
+          try:
+              d = json.load(sys.stdin)
+              print("true" if d.get("mode") == "clone" and not str(d.get("ref_text") or "").strip() else "false")
+          except Exception:
+              print("true")')
+          fi
+          echo "Whisper dibutuhkan: $NEED"
+          echo "needed=$NEED" >> "$GITHUB_OUTPUT"
+
       - uses: ./.github/actions/setup-tts
+        with:
+          whisper: ${{ steps.asr.outputs.needed }}
 
       - name: Render
         env:

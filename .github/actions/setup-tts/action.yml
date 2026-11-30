@@ -1,5 +1,14 @@
 name: setup-tts
 description: Siapkan Python 3.11, ffmpeg, PyTorch CPU, OmniVoice, dan cache model Hugging Face
+
+inputs:
+  whisper:
+    description: >-
+      'true' = pulihkan cache model Whisper (~1,6 GB). Hanya perlu bila ada job clone tanpa transkrip.
+      Selain itu dilewati (hemat ~15-25 dtk); bila ternyata dibutuhkan, modelnya diunduh saat itu juga.
+    required: false
+    default: 'false'
+
 runs:
   using: composite
   steps:
@@ -12,8 +21,14 @@ runs:
     - name: Paket sistem (ffmpeg, libsndfile)
       shell: bash
       run: |
-        sudo apt-get update -qq
-        sudo apt-get install -y -qq ffmpeg libsndfile1
+        # ffmpeg tidak ada di image runner. Pasang langsung tanpa apt-get update (lebih cepat);
+        # bila indeks paket usang sehingga gagal, ulangi dengan update.
+        if ! command -v ffmpeg >/dev/null 2>&1 || ! command -v ffprobe >/dev/null 2>&1 || ! ldconfig -p | grep -q libsndfile; then
+          sudo apt-get install -y -qq --no-install-recommends ffmpeg libsndfile1 || {
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq --no-install-recommends ffmpeg libsndfile1
+          }
+        fi
 
     - name: Spesifikasi runner
       shell: bash
@@ -39,7 +54,8 @@ runs:
         path: .hf/hub/models--k2-fsa--OmniVoice
         key: hf-omnivoice-${{ steps.hf.outputs.rev }}
 
-    - name: Cache model Whisper (hanya terpakai bila clone tanpa transkrip)
+    - name: Cache model Whisper (hanya bila ada job clone tanpa transkrip)
+      if: inputs.whisper == 'true'
       uses: actions/cache@v6
       with:
         path: .hf/hub/models--openai--whisper-large-v3-turbo
@@ -48,7 +64,6 @@ runs:
     - name: Pasang PyTorch CPU dan OmniVoice
       shell: bash
       run: |
-        python -m pip install --upgrade pip
         pip install torch==2.8.0 torchaudio==2.8.0 --index-url https://download.pytorch.org/whl/cpu
         pip install -r scripts/requirements.txt
         python -c "import torch, omnivoice; print('torch', torch.__version__)"
