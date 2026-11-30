@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import wave
 import traceback
 import urllib.error
 import urllib.request
@@ -32,6 +33,9 @@ MODEL_ID = "k2-fsa/OmniVoice"
 PAUSE_SEC = 0.25
 MAX_REF_SEC = 30.0
 UA = "omnivoice-studio-runner/1.0"
+# Render paralel (hanya mode clone): satu job dibagi ke beberapa runner, tiap runner memegang potongan selang-seling.
+MAX_SHARDS = 4
+MIN_CHUNKS_PER_SHARD = 2  # potongan sedikit tidak sepadan dengan biaya menyalakan runner baru
 
 
 class JobError(Exception):
@@ -166,8 +170,45 @@ def get_model():
 
 
 # ------------------------------------------------------------------ render
-def render_job(inp: dict, work: Path, ref_wav: Path | None, progress) -> dict:
+def make_chunks(inp: dict) -> list[str]:
+    """Validasi teks/mode lalu pecah jadi potongan. Murni Python (tanpa model) agar tahap plan ringan."""
     text = str(inp.get("text") or "")
+    mode = str(inp.get("mode") or "auto")
+    lang = str(inp.get("language") or "id")
+    if not text.strip():
+        raise JobError("Teks kosong")
+    if mode not in ("auto", "clone", "design"):
+        raise JobError("Mode tidak dikenal")
+    chunks = split_chunks(normalize_expressive(text, indonesian=(lang == "id")))
+    if not chunks:
+        raise JobError("Teks kosong setelah dibersihkan")
+    return chunks
+
+
+def choose_shards(mode: str, total: int, max_shards: int = MAX_SHARDS) -> int:
+    """Jumlah runner paralel. Hanya clone: potongannya berdiri sendiri (prompt referensi dipakai bersama).
+    Auto bergantung pada potongan pertama dan design menjaga instruct berurutan, jadi tetap satu runner."""
+    if mode != "clone":
+        return 1
+    return max(1, min(max_shards, total // MIN_CHUNKS_PER_SHARD))
+
+
+def shard_indices(total: int, idx: int, n: int) -> list[int]:
+    """Potongan selang-seling (idx, idx+n, ...) agar beban antar-runner seimbang walau panjang potongan beda."""
+    return list(range(idx, total, n))
+
+
+def write_silence(path: Path, sr: int, sec: float) -> None:
+    with wave.open(str(path), "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(sr)
+        w.writeframes(b"\x00\x00" * int(sr * sec))
+
+
+def generate_parts(inp: dict, work: Path, ref_wav: Path | None, progress, shard: tuple[int, int] | None = None) -> dict:
+    """Hasilkan WAV per potongan ke `work` (c0000.wav, ...). shard=(idx, n) memproses potongan idx, idx+n, ...
+    progress(done_di_shard, jumlah_potongan_shard, total_semua_potongan)."""
     mode = str(inp.get("mode") or "auto")
     lang = str(inp.get("language") or "id")
     num_step = int(inp.get("num_step") or 16)
@@ -175,20 +216,19 @@ def render_job(inp: dict, work: Path, ref_wav: Path | None, progress) -> dict:
     instruct = str(inp.get("instruct") or "").strip()
     ref_text = str(inp.get("ref_text") or "").strip()
 
-    if not text.strip():
-        raise JobError("Teks kosong")
-    if mode not in ("auto", "clone", "design"):
-        raise JobError("Mode tidak dikenal")
+    chunks = make_chunks(inp)
     if mode == "clone" and ref_wav is None:
         raise JobError("Audio referensi tidak tersedia")
     if mode == "design" and not instruct:
         raise JobError("Atribut desain suara kosong")
-
-    chunks = split_chunks(normalize_expressive(text, indonesian=(lang == "id")))
-    if not chunks:
-        raise JobError("Teks kosong setelah dibersihkan")
+    idx, n = shard if shard else (0, 1)
+    if n > 1 and mode != "clone":
+        raise JobError("Render paralel hanya untuk mode clone")
     total = len(chunks)
-    progress(0, total)
+    sel = shard_indices(total, idx, n)
+    progress(0, len(sel), total)
+    if not sel:
+        return {"parts": [], "sr": 0, "gen_sec": 0.0, "load_sec": 0.0, "total": total}
 
     model = get_model()
     import numpy as np
@@ -211,10 +251,11 @@ def render_job(inp: dict, work: Path, ref_wav: Path | None, progress) -> dict:
         prompt = model.create_voice_clone_prompt(ref_audio=str(ref_wav), ref_text=ref_text or None)
         log(f"Prompt kloning siap dalam {time.time() - t0:.1f} dtk")
 
-    parts: list[Path] = []
+    parts: list[tuple[int, Path]] = []
     t_gen = time.time()
-    for i, chunk in enumerate(chunks):
+    for k, gi in enumerate(sel):
         t0 = time.time()
+        chunk = chunks[gi]
         gk = dict(kwargs)
         if mode == "design":
             # Atribut desain (gender/usia/pitch/whisper) harus berlaku di SETIAP potongan.
@@ -228,20 +269,23 @@ def render_job(inp: dict, work: Path, ref_wav: Path | None, progress) -> dict:
         wav = np.ascontiguousarray(model.generate(text=chunk, language=lang, **gk)[0], dtype=np.float32)
         # Auto: pakai potongan pertama sebagai referensi suara agar konsisten antarpotongan.
         # (Tidak berlaku untuk design/clone - lihat komentar di atas.)
-        if mode == "auto" and prompt is None and total > 1 and i == 0:
+        if mode == "auto" and prompt is None and total > 1 and k == 0:
             try:
                 prompt = model.create_voice_clone_prompt(ref_audio=(wav, sr), ref_text=chunk)
             except Exception as e:  # noqa: BLE001
                 log(f"Gagal membuat prompt konsistensi ({type(e).__name__}); suara bisa bervariasi antarpotongan")
-        p = work / f"c{i:04d}.wav"
+        p = work / f"c{gi:04d}.wav"
         sf.write(str(p), wav, sr, subtype="PCM_16")
-        parts.append(p)
-        log(f"potongan {i + 1}/{total}: {time.time() - t0:.1f} dtk -> audio {len(wav) / sr:.1f} dtk")
-        progress(i + 1, total)
-    elapsed = time.time() - t_gen
+        parts.append((gi, p))
+        log(f"potongan {gi + 1}/{total}: {time.time() - t0:.1f} dtk -> audio {len(wav) / sr:.1f} dtk")
+        progress(k + 1, len(sel), total)
+    return {"parts": parts, "sr": sr, "gen_sec": time.time() - t_gen, "load_sec": _LOAD_SEC, "total": total}
 
+
+def assemble(parts: list[Path], sr: int, work: Path) -> dict:
+    """Gabungkan WAV berurutan (jeda PAUSE_SEC), loudnorm, lalu MP3. Hanya butuh ffmpeg, tanpa numpy/torch."""
     silence = work / "silence.wav"
-    sf.write(str(silence), np.zeros(int(sr * PAUSE_SEC), dtype=np.float32), sr, subtype="PCM_16")
+    write_silence(silence, sr, PAUSE_SEC)
     lst = work / "list.txt"
     with open(lst, "w") as f:
         for i, p in enumerate(parts):
@@ -256,11 +300,18 @@ def render_job(inp: dict, work: Path, ref_wav: Path | None, progress) -> dict:
     r = run(["ffmpeg", "-nostdin", "-y", "-v", "error", "-i", str(out_wav), "-c:a", "libmp3lame", "-b:a", "128k", str(out_mp3)])
     if r.returncode != 0:
         raise JobError("Gagal membuat MP3 (ffmpeg)")
+    return {"wav": out_wav, "mp3": out_mp3, "audio_sec": probe_duration(out_wav)}
 
-    audio_sec = probe_duration(out_wav)
+
+def render_job(inp: dict, work: Path, ref_wav: Path | None, progress) -> dict:
+    """Satu proses, semua potongan (mode lokal/benchmark dan job satu-runner)."""
+    g = generate_parts(inp, work, ref_wav, lambda d, s, t: progress(d, t))
+    a = assemble([p for _, p in g["parts"]], g["sr"], work)
+    audio_sec = a["audio_sec"]
+    elapsed = g["gen_sec"]
     rtf = elapsed / audio_sec if audio_sec > 0 else 0.0
-    return {"wav": out_wav, "mp3": out_mp3, "audio_sec": audio_sec, "elapsed_sec": elapsed, "rtf": rtf,
-            "chunks": total, "load_sec": _LOAD_SEC}
+    return {"wav": a["wav"], "mp3": a["mp3"], "audio_sec": audio_sec, "elapsed_sec": elapsed, "rtf": rtf,
+            "chunks": g["total"], "load_sec": g["load_sec"]}
 
 
 # ------------------------------------------------------------------ mode Worker
@@ -338,6 +389,162 @@ def main_remote() -> int:
     return 0
 
 
+# ------------------------------------------------------------------ render paralel (tahap workflow)
+def gh_output(**kv: object) -> None:
+    lines = "".join(f"{k}={v}\n" for k, v in kv.items())
+    path = os.environ.get("GITHUB_OUTPUT")
+    if path:
+        with open(path, "a") as f:
+            f.write(lines)
+    else:
+        print(lines, end="")
+
+
+def mask_input(inp: dict) -> None:
+    for k in ("text", "ref_text", "ref_key", "instruct"):
+        mask(inp.get(k))
+
+
+def stage_plan(api: Api, jid: str) -> int:
+    """Klaim job, hitung potongan, tentukan jumlah runner. Ringan: tanpa model dan tanpa pip install."""
+    claim = api.json("POST", "/api/internal/claim", {"job_id": jid})
+    if not claim.get("job_id"):
+        log("Job sudah diambil atau selesai; tidak ada yang dirender")
+        gh_output(shards="[]", nshards="0", whisper="false", chunks="0")
+        return 0
+    inp = claim.get("input")
+    try:
+        if not isinstance(inp, dict):
+            raise JobError("Input job tidak ditemukan")
+        mask_input(inp)
+        chunks = make_chunks(inp)
+        mode = str(inp.get("mode") or "auto")
+        try:
+            cap = max(1, min(8, int(os.environ.get("RENDER_SHARDS") or MAX_SHARDS)))
+        except ValueError:
+            cap = MAX_SHARDS
+        n = choose_shards(mode, len(chunks), cap)
+        whisper = mode == "clone" and not str(inp.get("ref_text") or "").strip()
+        log(f"Job {jid[:8]} mode={mode} num_step={inp.get('num_step')} chars={len(str(inp.get('text') or ''))} "
+            f"potongan={len(chunks)} runner={n} whisper={whisper}")
+        api.json("POST", f"/api/internal/jobs/{jid}/progress", {"done": 0, "total": len(chunks)})
+        gh_output(shards=json.dumps(list(range(n))), nshards=n, whisper="true" if whisper else "false", chunks=len(chunks))
+        return 0
+    except JobError as e:
+        log(f"Job {jid[:8]} gagal: {e}")
+        report_failed(api, jid, str(e))
+    except Exception as e:  # noqa: BLE001
+        traceback.print_exc()
+        report_failed(api, jid, f"Kesalahan internal render ({type(e).__name__})")
+    gh_output(shards="[]", nshards="0", whisper="false", chunks="0")
+    return 0
+
+
+def stage_shard(api: Api, jid: str, idx: int, n: int, parts_dir: Path) -> int:
+    """Render potongan idx, idx+n, ... lalu tulis WAV + shard-{idx}.json ke parts_dir (diunggah sebagai artifact)."""
+    parts_dir.mkdir(parents=True, exist_ok=True)
+    work = Path(tempfile.mkdtemp(prefix="ref-"))
+    try:
+        inp = api.json("GET", f"/api/internal/jobs/{jid}/input")
+        if not isinstance(inp, dict) or not inp:
+            raise JobError("Input job tidak ditemukan")
+        mask_input(inp)
+        ref_wav = None
+        if inp.get("mode") == "clone":
+            raw = work / "ref.raw"
+            api.download(f"/api/internal/jobs/{jid}/ref", raw)
+            ref_wav = prep_ref(raw, work / "ref.wav")
+
+        def progress(done: int, n_sel: int, total: int) -> None:
+            # Perkiraan global = bagian runner ini x jumlah runner. Worker menyimpan nilai terbesar (tidak mundur).
+            try:
+                api.json("POST", f"/api/internal/jobs/{jid}/progress", {"done": min(total, done * n), "total": total})
+            except Exception as e:  # noqa: BLE001
+                log(f"progress gagal terkirim ({type(e).__name__})")
+
+        g = generate_parts(inp, parts_dir, ref_wav, progress, shard=(idx, n))
+        meta = {"shard": idx, "shards": n, "sr": g["sr"], "gen_sec": g["gen_sec"], "load_sec": g["load_sec"],
+                "total": g["total"], "chunks": [gi for gi, _ in g["parts"]]}
+        (parts_dir / f"shard-{idx}.json").write_text(json.dumps(meta))
+        log(f"Runner {idx + 1}/{n} selesai: {len(meta['chunks'])} potongan, render {g['gen_sec']:.1f} dtk")
+        return 0
+    except JobError as e:
+        log(f"Job {jid[:8]} gagal: {e}")
+        report_failed(api, jid, str(e))
+    except Exception as e:  # noqa: BLE001
+        traceback.print_exc()
+        report_failed(api, jid, f"Kesalahan internal render ({type(e).__name__})")
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    return 1
+
+
+def stage_finalize(api: Api, jid: str, n: int, parts_dir: Path) -> int:
+    """Gabungkan potongan dari semua runner, unggah WAV/MP3, tandai selesai."""
+    work = Path(tempfile.mkdtemp(prefix="final-"))
+    try:
+        metas = []
+        for i in range(n):
+            mp = parts_dir / f"shard-{i}.json"
+            if not mp.exists():
+                raise JobError("Hasil render tidak lengkap (bagian runner hilang)")
+            metas.append(json.loads(mp.read_text()))
+        order = sorted(c for m in metas for c in m["chunks"])
+        total = metas[0]["total"]
+        if not order or order != list(range(total)):
+            raise JobError("Hasil render tidak lengkap (potongan hilang)")
+        files = [(parts_dir / f"c{i:04d}.wav").resolve() for i in order]
+        if any(not f.exists() for f in files):
+            raise JobError("Hasil render tidak lengkap (file audio hilang)")
+        sr = int(metas[0]["sr"])
+        a = assemble(files, sr, work)
+        # Waktu dinding = runner paling lambat (semuanya berjalan bersamaan).
+        elapsed = max(float(m["gen_sec"]) for m in metas)
+        audio_sec = a["audio_sec"]
+        rtf = elapsed / audio_sec if audio_sec > 0 else 0.0
+        api.upload(f"/api/internal/jobs/{jid}/result?fmt=wav", a["wav"])
+        api.upload(f"/api/internal/jobs/{jid}/result?fmt=mp3", a["mp3"])
+        api.json("POST", f"/api/internal/jobs/{jid}/status", {
+            "status": "done", "audio_sec": round(audio_sec, 3),
+            "elapsed_sec": round(elapsed, 3), "rtf": round(rtf, 4),
+        })
+        log(f"Job {jid[:8]} selesai: audio {audio_sec:.1f} dtk, render {elapsed:.1f} dtk ({n} runner), RTF {rtf:.2f}")
+        return 0
+    except JobError as e:
+        log(f"Job {jid[:8]} gagal: {e}")
+        report_failed(api, jid, str(e))
+    except Exception as e:  # noqa: BLE001
+        traceback.print_exc()
+        report_failed(api, jid, f"Kesalahan internal render ({type(e).__name__})")
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    return 1
+
+
+def main_stage(a: argparse.Namespace) -> int:
+    base, token = os.environ.get("WORKER_URL", ""), os.environ.get("JOB_TOKEN", "")
+    jid = os.environ.get("JOB_ID", "").strip()
+    if not base or not token:
+        log("WORKER_URL/JOB_TOKEN belum diatur")
+        return 2
+    if not UUID_RE.match(jid):
+        log("JOB_ID tidak valid")
+        return 2
+    api = Api(base, token)
+    parts = Path(a.parts)
+    if a.stage == "plan":
+        return stage_plan(api, jid)
+    if a.shards is None or a.shards < 1:
+        log("--shards wajib untuk tahap shard/finalize")
+        return 2
+    if a.stage == "shard":
+        if a.shard is None or not (0 <= a.shard < a.shards):
+            log("--shard di luar rentang")
+            return 2
+        return stage_shard(api, jid, a.shard, a.shards, parts)
+    return stage_finalize(api, jid, a.shards, parts)
+
+
 # ------------------------------------------------------------------ mode lokal
 def main_local(inp_path: str, out_dir: str) -> int:
     out = Path(out_dir)
@@ -384,5 +591,11 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--local", metavar="INPUT_JSON", help="jalankan tanpa Worker (uji/benchmark)")
     ap.add_argument("--out", default="out", help="folder keluaran untuk mode lokal")
+    ap.add_argument("--stage", choices=["plan", "shard", "finalize"], help="tahap render paralel di workflow")
+    ap.add_argument("--shard", type=int, help="indeks runner (0-based) untuk --stage shard")
+    ap.add_argument("--shards", type=int, help="jumlah runner untuk --stage shard/finalize")
+    ap.add_argument("--parts", default="parts", help="folder potongan WAV antar-tahap")
     a = ap.parse_args()
-    sys.exit(main_local(a.local, a.out) if a.local else main_remote())
+    if a.local:
+        sys.exit(main_local(a.local, a.out))
+    sys.exit(main_stage(a) if a.stage else main_remote())

@@ -486,7 +486,8 @@ app.post('/api/internal/jobs/:id/progress', async (c) => {
   const total = num(b.total);
   if (done === null || total === null || done < 0 || total < 0) return bad(c, 400, 'Progress tidak valid');
   await c.env.DB.prepare(
-    "UPDATE jobs SET progress_done = ?, progress_total = ?, updated_at = ? WHERE id = ? AND status = 'running'",
+    // MAX: beberapa runner paralel melapor sendiri-sendiri; angka di layar tidak boleh mundur.
+    "UPDATE jobs SET progress_done = MAX(progress_done, ?), progress_total = ?, updated_at = ? WHERE id = ? AND status = 'running'",
   ).bind(Math.floor(done), Math.floor(total), nowSec(), id).run();
   return c.json({ ok: true });
 });
@@ -530,10 +531,19 @@ app.post('/api/internal/jobs/:id/status', async (c) => {
   return bad(c, 400, 'status harus done atau failed');
 });
 
-// Dipanggil workflow bila runner mati/dibatalkan: gagalkan job yang sedang running (dan job_id yang belum sempat diklaim).
+// Dipanggil workflow bila runner mati/dibatalkan.
+// scope "job": hanya job itu yang digagalkan (render paralel: job lain boleh tetap berjalan).
+// Tanpa scope (workflow lama): semua job running digagalkan, plus job_id yang belum sempat diklaim.
 app.post('/api/internal/fail-running', async (c) => {
-  const b = await c.req.json<{ error?: string; job_id?: string }>().catch((): { error?: string; job_id?: string } => ({}));
+  const b = await c.req
+    .json<{ error?: string; job_id?: string; scope?: string }>()
+    .catch((): { error?: string; job_id?: string; scope?: string } => ({}));
   const msg = String(b.error ?? 'Render gagal atau dibatalkan').slice(0, 300);
+  if (b.scope === 'job') {
+    if (!b.job_id || !UUID_RE.test(b.job_id)) return bad(c, 400, 'job_id tidak valid');
+    await failJob(c.env, b.job_id, msg);
+    return c.json({ ok: true });
+  }
   const t = nowSec();
   await c.env.DB.prepare("UPDATE jobs SET status = 'failed', error = ?, updated_at = ? WHERE status = 'running'")
     .bind(msg, t).run();
