@@ -27,7 +27,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from idnorm import split_chunks  # noqa: E402
 # normalize_expressive = normalize_text + tag non-verbal OmniVoice ([laughter], dll) dan elipsis tetap utuh.
 from expressive import normalize_expressive  # noqa: E402
-from subtitle import asr_srt, tts_srt  # noqa: E402
+from subtitle import asr_srt, tts_srt, whisper_json  # noqa: E402
 
 UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 MODEL_ID = "k2-fsa/OmniVoice"
@@ -315,11 +315,12 @@ def render_job(inp: dict, work: Path, ref_wav: Path | None, progress) -> dict:
     files = [p for _, p in g["parts"]]
     a = assemble(files, g["sr"], work)
     srt = write_srt(inp, files, work)
+    words = write_word_json(inp, a["wav"], work) if inp.get("word_timestamps") else None
     audio_sec = a["audio_sec"]
     elapsed = g["gen_sec"]
     rtf = elapsed / audio_sec if audio_sec > 0 else 0.0
     return {"wav": a["wav"], "mp3": a["mp3"], "audio_sec": audio_sec, "elapsed_sec": elapsed, "rtf": rtf,
-            "chunks": g["total"], "load_sec": g["load_sec"], "srt": srt}
+            "chunks": g["total"], "load_sec": g["load_sec"], "srt": srt, "json": words}
 
 
 def write_srt(inp: dict, parts: list[Path], work: Path) -> Path | None:
@@ -369,6 +370,45 @@ def run_whisper(wav: Path, lang: str) -> dict:
     if ASR_LANGS[lang]:
         gen["language"] = ASR_LANGS[lang]
     return asr({"raw": audio, "sampling_rate": ASR_SR}, return_timestamps=True, generate_kwargs=gen)
+
+
+def run_whisper_words(wav: Path, lang: str) -> list[dict]:
+    """Whisper dengan timestamp per kata. Kembalikan [{"timestamp": (mulai, selesai|None), "text": str}].
+    chunk_length_s=30: audio lebih panjang dari 30 detik diproses bertahap (dibutuhkan untuk timestamp kata)."""
+    import numpy as np
+    import torch
+    from transformers import pipeline
+
+    torch.set_num_threads(os.cpu_count() or 4)
+    with wave.open(str(wav), "rb") as w:
+        audio = np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16).astype(np.float32) / 32768.0
+    t0 = time.time()
+    asr = pipeline("automatic-speech-recognition", model=ASR_MODEL_ID, device="cpu", dtype=torch.float32,
+                   chunk_length_s=30)
+    log(f"Whisper dimuat dalam {time.time() - t0:.1f} dtk")
+    gen = {"task": "transcribe"}
+    if ASR_LANGS.get(lang):
+        gen["language"] = ASR_LANGS[lang]
+    out = asr({"raw": audio, "sampling_rate": ASR_SR}, return_timestamps="word", generate_kwargs=gen)
+    return list(out.get("chunks") or [])
+
+
+def write_word_json(inp: dict, wav: Path, work: Path) -> Path | None:
+    """Whisper JSON (timestamp per kata) dari audio hasil akhir. Gagal tidak boleh menggagalkan audio.
+    Isi transkrip sengaja tidak dicetak ke log (log Actions repo publik bisa dibaca siapa saja)."""
+    try:
+        wav16 = work / "words16.wav"
+        dur = prep_stt(wav, wav16)
+        lang = str(inp.get("language") or "id")
+        t0 = time.time()
+        words = run_whisper_words(wav16, lang)
+        out = work / "output.json"
+        out.write_text(json.dumps(whisper_json(words, dur, lang), ensure_ascii=False), encoding="utf-8")
+        log(f"Whisper JSON: {len(words)} kata dalam {time.time() - t0:.1f} dtk")
+        return out
+    except Exception as e:  # noqa: BLE001
+        log(f"Whisper JSON gagal dibuat ({type(e).__name__}); audio tetap diunggah")
+        return None
 
 
 def transcribe_job(inp: dict, raw: Path, work: Path) -> dict:
@@ -463,6 +503,8 @@ def process_remote(api: Api, jid: str, inp: object) -> None:
         api.upload(f"/api/internal/jobs/{jid}/result?fmt=mp3", res["mp3"])
         if res.get("srt"):
             api.upload(f"/api/internal/jobs/{jid}/result?fmt=srt", res["srt"])
+        if res.get("json"):
+            api.upload(f"/api/internal/jobs/{jid}/result?fmt=json", res["json"])
         api.json("POST", f"/api/internal/jobs/{jid}/status", {
             "status": "done", "audio_sec": round(res["audio_sec"], 3),
             "elapsed_sec": round(res["elapsed_sec"], 3), "rtf": round(res["rtf"], 4),
@@ -528,7 +570,7 @@ def stage_plan(api: Api, jid: str) -> int:
     claim = api.json("POST", "/api/internal/claim", {"job_id": jid})
     if not claim.get("job_id"):
         log("Job sudah diambil atau selesai; tidak ada yang dirender")
-        gh_output(shards="[]", nshards="0", whisper="false", chunks="0", stt="false")
+        gh_output(shards="[]", nshards="0", whisper="false", chunks="0", stt="false", align="false")
         return 0
     inp = claim.get("input")
     try:
@@ -537,7 +579,7 @@ def stage_plan(api: Api, jid: str) -> int:
         mask_input(inp)
         if inp.get("mode") == "stt":
             log(f"Job {jid[:8]} mode=stt")
-            gh_output(shards="[]", nshards="0", whisper="true", chunks="0", stt="true")
+            gh_output(shards="[]", nshards="0", whisper="true", chunks="0", stt="true", align="false")
             return 0
         chunks = make_chunks(inp)
         mode = str(inp.get("mode") or "auto")
@@ -547,10 +589,13 @@ def stage_plan(api: Api, jid: str) -> int:
             cap = MAX_SHARDS
         n = choose_shards(mode, len(chunks), cap)
         whisper = mode == "clone" and not str(inp.get("ref_text") or "").strip()
+        # Timestamp kata (opsional per job): tahap finalize butuh torch + Whisper hanya bila true.
+        align = bool(inp.get("word_timestamps"))
         log(f"Job {jid[:8]} mode={mode} num_step={inp.get('num_step')} chars={len(str(inp.get('text') or ''))} "
-            f"potongan={len(chunks)} runner={n} whisper={whisper}")
+            f"potongan={len(chunks)} runner={n} whisper={whisper} align={align}")
         api.json("POST", f"/api/internal/jobs/{jid}/progress", {"done": 0, "total": len(chunks)})
-        gh_output(shards=json.dumps(list(range(n))), nshards=n, whisper="true" if whisper else "false", chunks=len(chunks), stt="false")
+        gh_output(shards=json.dumps(list(range(n))), nshards=n, whisper="true" if whisper else "false", chunks=len(chunks),
+                  stt="false", align="true" if align else "false")
         return 0
     except JobError as e:
         log(f"Job {jid[:8]} gagal: {e}")
@@ -558,7 +603,7 @@ def stage_plan(api: Api, jid: str) -> int:
     except Exception as e:  # noqa: BLE001
         traceback.print_exc()
         report_failed(api, jid, f"Kesalahan internal render ({type(e).__name__})")
-    gh_output(shards="[]", nshards="0", whisper="false", chunks="0", stt="false")
+    gh_output(shards="[]", nshards="0", whisper="false", chunks="0", stt="false", align="false")
     return 0
 
 
@@ -626,6 +671,7 @@ def stage_finalize(api: Api, jid: str, n: int, parts_dir: Path) -> int:
         rtf = elapsed / audio_sec if audio_sec > 0 else 0.0
         api.upload(f"/api/internal/jobs/{jid}/result?fmt=wav", a["wav"])
         api.upload(f"/api/internal/jobs/{jid}/result?fmt=mp3", a["mp3"])
+        inp: dict = {}
         try:
             inp = api.json("GET", f"/api/internal/jobs/{jid}/input")
             mask_input(inp)
@@ -634,6 +680,14 @@ def stage_finalize(api: Api, jid: str, n: int, parts_dir: Path) -> int:
                 api.upload(f"/api/internal/jobs/{jid}/result?fmt=srt", srt)
         except Exception as e:  # noqa: BLE001
             log(f"Subtitle SRT gagal diunggah ({type(e).__name__}); audio tetap tersedia")
+        # Whisper JSON (opsional per job) harus terunggah SEBELUM status done agar UI langsung melihatnya.
+        try:
+            if isinstance(inp, dict) and inp.get("word_timestamps"):
+                wj = write_word_json(inp, a["wav"], work)
+                if wj:
+                    api.upload(f"/api/internal/jobs/{jid}/result?fmt=json", wj)
+        except Exception as e:  # noqa: BLE001
+            log(f"Whisper JSON gagal diunggah ({type(e).__name__}); audio tetap tersedia")
         api.json("POST", f"/api/internal/jobs/{jid}/status", {
             "status": "done", "audio_sec": round(audio_sec, 3),
             "elapsed_sec": round(elapsed, 3), "rtf": round(rtf, 4),
@@ -697,6 +751,8 @@ def main_local(inp_path: str, out_dir: str) -> int:
         shutil.copy(res["mp3"], out / "output.mp3")
         if res.get("srt"):
             shutil.copy(res["srt"], out / "output.srt")
+        if res.get("json"):
+            shutil.copy(res["json"], out / "output.json")
         summary = {
             "status": "done", "mode": inp.get("mode"), "num_step": inp.get("num_step"),
             "chars": len(str(inp.get("text") or "")), "chunks": res["chunks"],
