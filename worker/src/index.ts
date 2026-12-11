@@ -56,12 +56,14 @@ const MAX_REF_BYTES = 10 * 1024 * 1024;
 const MAX_STT_BYTES = 20 * 1024 * 1024;
 // Bahasa untuk suara ke teks; harus sama dengan ASR_LANGS di scripts/render.py.
 const STT_LANGS = new Set(['id', 'jv', 'ms', 'en', 'auto']);
-// Format hasil job. TTS: mp3 + wav + srt. Suara ke teks: txt + srt.
+// Format hasil job. TTS: mp3 + wav + srt (+ json bila word_timestamps). Suara ke teks: txt + srt.
+// json = Whisper JSON dengan timestamp per kata (gaya OpenAI verbose_json), lihat docs/word-timestamps.md.
 const RESULT_TYPES: Record<string, string> = {
   mp3: 'audio/mpeg',
   wav: 'audio/wav',
   srt: 'application/x-subrip; charset=utf-8',
   txt: 'text/plain; charset=utf-8',
+  json: 'application/json; charset=utf-8',
 };
 const MAX_RESULT_BYTES = 60 * 1024 * 1024;
 // Batas suara tersimpan: menjaga pemakaian R2 free tier (20 x maks 10 MB = maks 200 MB).
@@ -309,6 +311,8 @@ app.post('/api/jobs', async (c) => {
   const refText = String(form.get('ref_text') ?? '').trim();
   const voiceId = String(form.get('voice_id') ?? '').trim();
   const consent = form.get('consent') === 'true';
+  // Opsional: Whisper JSON dengan timestamp per kata (menambah waktu render di tahap finalize).
+  const wordTimestamps = form.get('word_timestamps') === 'true';
   const ref = form.get('ref');
   const maxChars = Number(c.env.MAX_CHARS);
 
@@ -364,6 +368,7 @@ app.post('/api/jobs', async (c) => {
       text, mode, language, num_step: numStep, speed, instruct,
       ref_text: refText || (voice ? voice.ref_text : ''),
       ref_key: refKey,
+      word_timestamps: wordTimestamps,
     };
     await c.env.BUCKET.put(`jobs/${id}/input.json`, JSON.stringify(input), {
       httpMetadata: { contentType: 'application/json' },
@@ -428,10 +433,11 @@ app.get('/api/jobs', async (c) => {
     'SELECT * FROM jobs ORDER BY created_at DESC LIMIT ?',
   ).bind(limit).all<JobRow>();
   const items = await Promise.all(rows.results.map(async (row) => {
-    const [input, audio, srt] = await Promise.all([
+    const [input, audio, srt, json] = await Promise.all([
       readInput(c.env, row.id),
       c.env.BUCKET.head(`jobs/${row.id}/output.mp3`),
       c.env.BUCKET.head(`jobs/${row.id}/output.srt`),
+      c.env.BUCKET.head(`jobs/${row.id}/output.json`),
     ]);
     const source = row.mode === 'stt' ? input?.filename : input?.text;
     const sourceText = typeof source === 'string' ? source : '';
@@ -443,6 +449,7 @@ app.get('/api/jobs', async (c) => {
       speed: typeof input?.speed === 'number' ? input.speed : 1,
       hasAudio: Boolean(audio),
       hasSrt: Boolean(srt),
+      hasJson: Boolean(json),
     };
   }));
   return c.json({ items, count: items.length, limit });
@@ -496,11 +503,12 @@ app.get('/api/jobs/:id/audio', async (c) => {
   return sendResult(c, id, fmt, 'Audio belum tersedia atau sudah dihapus');
 });
 
-// Subtitle SRT (TTS dan suara ke teks) serta transkrip TXT.
+// Subtitle SRT (TTS dan suara ke teks), transkrip TXT, dan Whisper JSON per kata (TTS, opsional).
 app.get('/api/jobs/:id/text', async (c) => {
   const id = c.req.param('id');
   if (!UUID_RE.test(id)) return bad(c, 404, 'Tidak ditemukan');
-  const fmt = c.req.query('fmt') === 'srt' ? 'srt' : 'txt';
+  const q = c.req.query('fmt');
+  const fmt = q === 'srt' ? 'srt' : q === 'json' ? 'json' : 'txt';
   return sendResult(c, id, fmt, 'File belum tersedia atau sudah dihapus');
 });
 
@@ -570,7 +578,7 @@ app.put('/api/internal/jobs/:id/result', async (c) => {
   const id = c.req.param('id');
   if (!UUID_RE.test(id)) return bad(c, 404, 'Tidak ditemukan');
   const fmt = c.req.query('fmt');
-  if (!fmt || !Object.hasOwn(RESULT_TYPES, fmt)) return bad(c, 400, 'fmt harus mp3, wav, srt, atau txt');
+  if (!fmt || !Object.hasOwn(RESULT_TYPES, fmt)) return bad(c, 400, 'fmt harus mp3, wav, srt, txt, atau json');
   const len = Number(c.req.header('content-length') ?? 0);
   if (!c.req.raw.body || !(len > 0)) return bad(c, 400, 'Body kosong atau tanpa Content-Length');
   if (len > MAX_RESULT_BYTES) return bad(c, 413, 'Hasil terlalu besar');
