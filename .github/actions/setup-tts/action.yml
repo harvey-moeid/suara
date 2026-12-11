@@ -8,6 +8,10 @@ inputs:
       Selain itu dilewati (hemat ~15-25 dtk); bila ternyata dibutuhkan, modelnya diunduh saat itu juga.
     required: false
     default: 'false'
+  omnivoice-model:
+    description: "'false' = lewati cache model OmniVoice (job suara ke teks hanya butuh Whisper)."
+    required: false
+    default: 'true'
 
 runs:
   using: composite
@@ -49,12 +53,13 @@ runs:
         echo "rev=$REV" >> "$GITHUB_OUTPUT"
 
     - name: Cache model OmniVoice
+      if: inputs.omnivoice-model == 'true'
       uses: actions/cache@v6
       with:
         path: .hf/hub/models--k2-fsa--OmniVoice
         key: hf-omnivoice-${{ steps.hf.outputs.rev }}
 
-    - name: Cache model Whisper (hanya bila ada job clone tanpa transkrip)
+    - name: Cache model Whisper (clone tanpa transkrip, atau suara ke teks)
       if: inputs.whisper == 'true'
       uses: actions/cache@v6
       with:
