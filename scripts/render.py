@@ -27,11 +27,17 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from idnorm import split_chunks  # noqa: E402
 # normalize_expressive = normalize_text + tag non-verbal OmniVoice ([laughter], dll) dan elipsis tetap utuh.
 from expressive import normalize_expressive  # noqa: E402
+from subtitle import asr_srt, tts_srt  # noqa: E402
 
 UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 MODEL_ID = "k2-fsa/OmniVoice"
 PAUSE_SEC = 0.25
 MAX_REF_SEC = 30.0
+ASR_MODEL_ID = "openai/whisper-large-v3-turbo"
+ASR_SR = 16000
+MAX_STT_SEC = 600.0  # batas audio untuk menu suara ke teks
+# Kode bahasa form -> bahasa Whisper. "auto" = Whisper menebak sendiri.
+ASR_LANGS = {"id": "indonesian", "jv": "javanese", "ms": "malay", "en": "english", "auto": None}
 UA = "omnivoice-studio-runner/1.0"
 # Render paralel (hanya mode clone): satu job dibagi ke beberapa runner, tiap runner memegang potongan selang-seling.
 MAX_SHARDS = 4
@@ -306,12 +312,120 @@ def assemble(parts: list[Path], sr: int, work: Path) -> dict:
 def render_job(inp: dict, work: Path, ref_wav: Path | None, progress) -> dict:
     """Satu proses, semua potongan (mode lokal/benchmark dan job satu-runner)."""
     g = generate_parts(inp, work, ref_wav, lambda d, s, t: progress(d, t))
-    a = assemble([p for _, p in g["parts"]], g["sr"], work)
+    files = [p for _, p in g["parts"]]
+    a = assemble(files, g["sr"], work)
+    srt = write_srt(inp, files, work)
     audio_sec = a["audio_sec"]
     elapsed = g["gen_sec"]
     rtf = elapsed / audio_sec if audio_sec > 0 else 0.0
     return {"wav": a["wav"], "mp3": a["mp3"], "audio_sec": audio_sec, "elapsed_sec": elapsed, "rtf": rtf,
-            "chunks": g["total"], "load_sec": g["load_sec"]}
+            "chunks": g["total"], "load_sec": g["load_sec"], "srt": srt}
+
+
+def write_srt(inp: dict, parts: list[Path], work: Path) -> Path | None:
+    """SRT untuk hasil TTS. Gagal membuat subtitle tidak boleh menggagalkan audio."""
+    try:
+        durations = []
+        for p in parts:
+            with wave.open(str(p), "rb") as w:
+                durations.append(w.getnframes() / w.getframerate())
+        srt = work / "output.srt"
+        srt.write_text(tts_srt(str(inp.get("text") or ""), make_chunks(inp), durations, PAUSE_SEC,
+                               str(inp.get("language") or "id")), encoding="utf-8")
+        return srt
+    except Exception as e:  # noqa: BLE001
+        log(f"Subtitle SRT gagal dibuat ({type(e).__name__}); audio tetap diunggah")
+        return None
+
+
+# ------------------------------------------------------------------ suara ke teks
+def prep_stt(raw: Path, wav: Path) -> float:
+    """Ubah audio/video unggahan ke WAV mono 16 kHz dan kembalikan durasinya."""
+    r = run(["ffmpeg", "-nostdin", "-y", "-v", "error", "-t", str(int(MAX_STT_SEC) + 5), "-i", str(raw), "-vn",
+             "-ac", "1", "-ar", str(ASR_SR), "-c:a", "pcm_s16le", str(wav)])
+    if r.returncode != 0 or not wav.exists():
+        raise JobError("Audio tidak bisa dibaca (format tidak didukung?)")
+    dur = probe_duration(wav)
+    if dur > MAX_STT_SEC + 0.5:
+        raise JobError(f"Audio lebih dari {int(MAX_STT_SEC // 60)} menit")
+    if dur < 0.5:
+        raise JobError("Audio terlalu pendek")
+    return dur
+
+
+def run_whisper(wav: Path, lang: str) -> dict:
+    """Kembalikan {"text": str, "chunks": [{"timestamp": (a, b), "text": str}]}."""
+    import numpy as np
+    import torch
+    from transformers import pipeline
+
+    torch.set_num_threads(os.cpu_count() or 4)
+    with wave.open(str(wav), "rb") as w:
+        audio = np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16).astype(np.float32) / 32768.0
+    t0 = time.time()
+    asr = pipeline("automatic-speech-recognition", model=ASR_MODEL_ID, device="cpu", dtype=torch.float32)
+    log(f"Whisper dimuat dalam {time.time() - t0:.1f} dtk")
+    gen = {"task": "transcribe"}
+    if ASR_LANGS[lang]:
+        gen["language"] = ASR_LANGS[lang]
+    return asr({"raw": audio, "sampling_rate": ASR_SR}, return_timestamps=True, generate_kwargs=gen)
+
+
+def transcribe_job(inp: dict, raw: Path, work: Path) -> dict:
+    lang = str(inp.get("language") or "id")
+    if lang not in ASR_LANGS:
+        raise JobError(f"Bahasa tidak didukung: {lang}")
+    wav = work / "stt.wav"
+    dur = prep_stt(raw, wav)
+    t0 = time.time()
+    out = run_whisper(wav, lang)
+    elapsed = time.time() - t0
+    text = str(out.get("text") or "").strip()
+    if not text:
+        raise JobError("Tidak ada ucapan yang terdeteksi")
+    txt, srt = work / "output.txt", work / "output.srt"
+    txt.write_text(text + "\n", encoding="utf-8")
+    srt.write_text(asr_srt(out.get("chunks") or [], dur), encoding="utf-8")
+    return {"txt": txt, "srt": srt, "audio_sec": dur, "elapsed_sec": elapsed, "rtf": elapsed / dur}
+
+
+def process_stt(api: Api, jid: str, inp: dict, work: Path) -> None:
+    try:
+        api.json("POST", f"/api/internal/jobs/{jid}/progress", {"done": 0, "total": 1})
+    except Exception as e:  # noqa: BLE001
+        log(f"progress gagal terkirim ({type(e).__name__})")
+    raw = work / "audio.raw"
+    api.download(f"/api/internal/jobs/{jid}/ref", raw)
+    res = transcribe_job(inp, raw, work)
+    # TXT terakhir: Worker menganggap job selesai hanya bila TXT sudah ada.
+    api.upload(f"/api/internal/jobs/{jid}/result?fmt=srt", res["srt"])
+    api.upload(f"/api/internal/jobs/{jid}/result?fmt=txt", res["txt"])
+    api.json("POST", f"/api/internal/jobs/{jid}/status", {
+        "status": "done", "audio_sec": round(res["audio_sec"], 3),
+        "elapsed_sec": round(res["elapsed_sec"], 3), "rtf": round(res["rtf"], 4),
+    })
+    # Isi transkrip sengaja tidak dicetak: log Actions repo publik bisa dibaca siapa saja.
+    log(f"Job {jid[:8]} selesai: audio {res['audio_sec']:.1f} dtk ditranskripsi dalam {res['elapsed_sec']:.1f} dtk")
+
+
+def stage_stt(api: Api, jid: str) -> int:
+    work = Path(tempfile.mkdtemp(prefix="stt-"))
+    try:
+        inp = api.json("GET", f"/api/internal/jobs/{jid}/input")
+        if not isinstance(inp, dict) or inp.get("mode") != "stt":
+            raise JobError("Input job tidak ditemukan")
+        mask_input(inp)
+        process_stt(api, jid, inp, work)
+        return 0
+    except JobError as e:
+        log(f"Job {jid[:8]} gagal: {e}")
+        report_failed(api, jid, str(e))
+    except Exception as e:  # noqa: BLE001
+        log(f"Job {jid[:8]} gagal: {type(e).__name__}")  # tanpa traceback: pesan bisa memuat isi transkrip
+        report_failed(api, jid, f"Kesalahan internal transkripsi ({type(e).__name__})")
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    return 1
 
 
 # ------------------------------------------------------------------ mode Worker
@@ -327,8 +441,10 @@ def process_remote(api: Api, jid: str, inp: object) -> None:
     try:
         if not isinstance(inp, dict):
             raise JobError("Input job tidak ditemukan")
-        for k in ("text", "ref_text", "ref_key", "instruct"):
-            mask(inp.get(k))
+        mask_input(inp)
+        if inp.get("mode") == "stt":
+            process_stt(api, jid, inp, work)
+            return
         log(f"Memproses job {jid[:8]} mode={inp.get('mode')} num_step={inp.get('num_step')} chars={len(str(inp.get('text') or ''))}")
 
         def progress(done: int, total: int) -> None:
@@ -345,6 +461,8 @@ def process_remote(api: Api, jid: str, inp: object) -> None:
         res = render_job(inp, work, ref_wav, progress)
         api.upload(f"/api/internal/jobs/{jid}/result?fmt=wav", res["wav"])
         api.upload(f"/api/internal/jobs/{jid}/result?fmt=mp3", res["mp3"])
+        if res.get("srt"):
+            api.upload(f"/api/internal/jobs/{jid}/result?fmt=srt", res["srt"])
         api.json("POST", f"/api/internal/jobs/{jid}/status", {
             "status": "done", "audio_sec": round(res["audio_sec"], 3),
             "elapsed_sec": round(res["elapsed_sec"], 3), "rtf": round(res["rtf"], 4),
@@ -401,7 +519,7 @@ def gh_output(**kv: object) -> None:
 
 
 def mask_input(inp: dict) -> None:
-    for k in ("text", "ref_text", "ref_key", "instruct"):
+    for k in ("text", "ref_text", "ref_key", "instruct", "filename"):
         mask(inp.get(k))
 
 
@@ -410,13 +528,17 @@ def stage_plan(api: Api, jid: str) -> int:
     claim = api.json("POST", "/api/internal/claim", {"job_id": jid})
     if not claim.get("job_id"):
         log("Job sudah diambil atau selesai; tidak ada yang dirender")
-        gh_output(shards="[]", nshards="0", whisper="false", chunks="0")
+        gh_output(shards="[]", nshards="0", whisper="false", chunks="0", stt="false")
         return 0
     inp = claim.get("input")
     try:
         if not isinstance(inp, dict):
             raise JobError("Input job tidak ditemukan")
         mask_input(inp)
+        if inp.get("mode") == "stt":
+            log(f"Job {jid[:8]} mode=stt")
+            gh_output(shards="[]", nshards="0", whisper="true", chunks="0", stt="true")
+            return 0
         chunks = make_chunks(inp)
         mode = str(inp.get("mode") or "auto")
         try:
@@ -428,7 +550,7 @@ def stage_plan(api: Api, jid: str) -> int:
         log(f"Job {jid[:8]} mode={mode} num_step={inp.get('num_step')} chars={len(str(inp.get('text') or ''))} "
             f"potongan={len(chunks)} runner={n} whisper={whisper}")
         api.json("POST", f"/api/internal/jobs/{jid}/progress", {"done": 0, "total": len(chunks)})
-        gh_output(shards=json.dumps(list(range(n))), nshards=n, whisper="true" if whisper else "false", chunks=len(chunks))
+        gh_output(shards=json.dumps(list(range(n))), nshards=n, whisper="true" if whisper else "false", chunks=len(chunks), stt="false")
         return 0
     except JobError as e:
         log(f"Job {jid[:8]} gagal: {e}")
@@ -436,7 +558,7 @@ def stage_plan(api: Api, jid: str) -> int:
     except Exception as e:  # noqa: BLE001
         traceback.print_exc()
         report_failed(api, jid, f"Kesalahan internal render ({type(e).__name__})")
-    gh_output(shards="[]", nshards="0", whisper="false", chunks="0")
+    gh_output(shards="[]", nshards="0", whisper="false", chunks="0", stt="false")
     return 0
 
 
@@ -504,6 +626,14 @@ def stage_finalize(api: Api, jid: str, n: int, parts_dir: Path) -> int:
         rtf = elapsed / audio_sec if audio_sec > 0 else 0.0
         api.upload(f"/api/internal/jobs/{jid}/result?fmt=wav", a["wav"])
         api.upload(f"/api/internal/jobs/{jid}/result?fmt=mp3", a["mp3"])
+        try:
+            inp = api.json("GET", f"/api/internal/jobs/{jid}/input")
+            mask_input(inp)
+            srt = write_srt(inp, files, work)
+            if srt:
+                api.upload(f"/api/internal/jobs/{jid}/result?fmt=srt", srt)
+        except Exception as e:  # noqa: BLE001
+            log(f"Subtitle SRT gagal diunggah ({type(e).__name__}); audio tetap tersedia")
         api.json("POST", f"/api/internal/jobs/{jid}/status", {
             "status": "done", "audio_sec": round(audio_sec, 3),
             "elapsed_sec": round(elapsed, 3), "rtf": round(rtf, 4),
@@ -534,6 +664,8 @@ def main_stage(a: argparse.Namespace) -> int:
     parts = Path(a.parts)
     if a.stage == "plan":
         return stage_plan(api, jid)
+    if a.stage == "stt":
+        return stage_stt(api, jid)
     if a.shards is None or a.shards < 1:
         log("--shards wajib untuk tahap shard/finalize")
         return 2
@@ -563,6 +695,8 @@ def main_local(inp_path: str, out_dir: str) -> int:
         res = render_job(inp, work, ref_wav, lambda d, t: log(f"progress {d}/{t}"))
         shutil.copy(res["wav"], out / "output.wav")
         shutil.copy(res["mp3"], out / "output.mp3")
+        if res.get("srt"):
+            shutil.copy(res["srt"], out / "output.srt")
         summary = {
             "status": "done", "mode": inp.get("mode"), "num_step": inp.get("num_step"),
             "chars": len(str(inp.get("text") or "")), "chunks": res["chunks"],
@@ -591,7 +725,7 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--local", metavar="INPUT_JSON", help="jalankan tanpa Worker (uji/benchmark)")
     ap.add_argument("--out", default="out", help="folder keluaran untuk mode lokal")
-    ap.add_argument("--stage", choices=["plan", "shard", "finalize"], help="tahap render paralel di workflow")
+    ap.add_argument("--stage", choices=["plan", "shard", "finalize", "stt"], help="tahap render paralel di workflow")
     ap.add_argument("--shard", type=int, help="indeks runner (0-based) untuk --stage shard")
     ap.add_argument("--shards", type=int, help="jumlah runner untuk --stage shard/finalize")
     ap.add_argument("--parts", default="parts", help="folder potongan WAV antar-tahap")

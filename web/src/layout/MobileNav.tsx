@@ -2,14 +2,14 @@ import type { View } from '../nav';
 import { cx } from '../ui/cx';
 import { NAV_ITEMS } from './navItems';
 
-// Bottom navigation untuk layar di bawah lg. Tiga tujuan utama, target sentuh min. 56px.
+// Bottom navigation untuk layar di bawah lg. Empat tujuan utama, target sentuh min. 56px.
 export function MobileNav({ view }: { view: View }) {
   return (
     <nav
       aria-label="Navigasi utama"
       className="fixed inset-x-0 bottom-0 z-30 border-t border-line bg-surface/95 pb-[env(safe-area-inset-bottom)] backdrop-blur lg:hidden"
     >
-      <ul className="mx-auto grid max-w-md grid-cols-3 gap-1 p-1.5">
+      <ul className="mx-auto grid max-w-md grid-cols-4 gap-1 p-1.5">
         {NAV_ITEMS.map((item) => {
           const active = item.view === view;
           return (

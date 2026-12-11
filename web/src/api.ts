@@ -1,10 +1,12 @@
 export type Mode = 'auto' | 'clone' | 'design';
+// 'stt' = suara ke teks (Whisper); bukan pilihan di form Buat suara.
+export type JobMode = Mode | 'stt';
 export type JobStatus = 'queued' | 'running' | 'done' | 'failed';
 
 export interface Job {
   id: string;
   status: JobStatus;
-  mode: Mode;
+  mode: JobMode;
   numStep: number;
   chars: number;
   progress: { done: number; total: number };
@@ -21,6 +23,7 @@ export interface AudioLibraryItem extends Job {
   language: string;
   speed: number;
   hasAudio: boolean;
+  hasSrt: boolean;
 }
 
 // Suara referensi yang disimpan; hanya terhapus lewat tombol Hapus suara.
@@ -145,6 +148,22 @@ export async function fetchAudio(id: string, fmt: 'mp3' | 'wav'): Promise<string
     throw new Error((data as { error?: string }).error ?? 'Audio tidak tersedia');
   }
   return URL.createObjectURL(await res.blob());
+}
+
+export async function submitTranscribe(audio: Blob, name: string, language: string): Promise<{ job_id: string }> {
+  const fd = new FormData();
+  fd.set('language', language);
+  fd.set('audio', audio, name);
+  return parse<{ job_id: string }>(await call('/api/transcribe', { method: 'POST', body: fd }));
+}
+
+export async function fetchText(id: string, fmt: 'txt' | 'srt'): Promise<string> {
+  const res = await call(`/api/jobs/${id}/text?fmt=${fmt}`);
+  if (!res.ok) {
+    const data: unknown = await res.json().catch(() => ({}));
+    throw new Error((data as { error?: string }).error ?? 'File tidak tersedia');
+  }
+  return res.text();
 }
 
 export async function listJobs(limit = 50): Promise<AudioLibraryItem[]> {

@@ -5,6 +5,7 @@ import { AppShell } from './layout/AppShell';
 import { PAGE_COPY } from './nav';
 import Overview from './pages/Overview';
 import Studio from './Studio';
+import Transcribe from './Transcribe';
 import { Button } from './ui/Button';
 import { NarasiTips } from './ui/NarasiTips';
 import { PlusIcon, RefreshIcon } from './ui/icons';
@@ -69,7 +70,7 @@ export default function Dashboard({ onLogout }: { onLogout: () => void }) {
         </div>
       )}
       {/* Studio tetap ter-mount agar teks, rekaman, dan polling job tidak hilang saat pindah ke Ringkasan. */}
-      <div hidden={view === 'overview'}>
+      <div hidden={view === 'overview' || view === 'transcribe'}>
         <Studio
           view={view === 'results' ? 'results' : 'create'}
           onNavigate={go}
@@ -82,6 +83,10 @@ export default function Dashboard({ onLogout }: { onLogout: () => void }) {
           refreshMeta={data.refreshMeta}
           refreshLibrary={data.refreshLibrary}
         />
+      </div>
+      {/* Tetap ter-mount agar rekaman dan polling job tidak hilang saat pindah halaman. */}
+      <div hidden={view !== 'transcribe'}>
+        <Transcribe meta={data.meta} onLogout={onLogout} refreshMeta={data.refreshMeta} refreshLibrary={data.refreshLibrary} />
       </div>
     </AppShell>
   );
