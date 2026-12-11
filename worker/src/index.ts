@@ -53,6 +53,16 @@ const DESIGN_ATTRS = new Set([
   'whisper',
 ]);
 const MAX_REF_BYTES = 10 * 1024 * 1024;
+const MAX_STT_BYTES = 20 * 1024 * 1024;
+// Bahasa untuk suara ke teks; harus sama dengan ASR_LANGS di scripts/render.py.
+const STT_LANGS = new Set(['id', 'jv', 'ms', 'en', 'auto']);
+// Format hasil job. TTS: mp3 + wav + srt. Suara ke teks: txt + srt.
+const RESULT_TYPES: Record<string, string> = {
+  mp3: 'audio/mpeg',
+  wav: 'audio/wav',
+  srt: 'application/x-subrip; charset=utf-8',
+  txt: 'text/plain; charset=utf-8',
+};
 const MAX_RESULT_BYTES = 60 * 1024 * 1024;
 // Batas suara tersimpan: menjaga pemakaian R2 free tier (20 x maks 10 MB = maks 200 MB).
 const MAX_VOICES = 20;
@@ -138,6 +148,31 @@ async function refundQuota(env: Env, day: string) {
   await env.DB.prepare('UPDATE quota SET count = count - 1 WHERE day = ? AND count > 0').bind(day).run();
 }
 
+// Kuota harian atomik. false = habis.
+async function takeQuota(env: Env, day: string): Promise<boolean> {
+  const q = await env.DB.prepare(
+    'INSERT INTO quota (day, count) VALUES (?, 1) ON CONFLICT(day) DO UPDATE SET count = count + 1 WHERE count < ? RETURNING count',
+  ).bind(day, Number(env.DAILY_QUOTA)).first<{ count: number }>();
+  return Boolean(q);
+}
+
+// Picu workflow; bila gagal, job ditandai gagal dan kuota dikembalikan.
+async function startJob(c: C, id: string, day: string) {
+  let status = 0;
+  try {
+    status = await dispatchRender(c.env, id);
+  } catch {
+    status = -1;
+  }
+  if (status !== 204) {
+    const msg = `Gagal memicu render (GitHub HTTP ${status})`;
+    await failJob(c.env, id, msg);
+    await refundQuota(c.env, day);
+    return c.json({ error: msg, job_id: id }, 502);
+  }
+  return c.json({ job_id: id }, 201);
+}
+
 const app = new Hono<{ Bindings: Env }>();
 
 app.get('/api/health', (c) => c.json({ ok: true }));
@@ -171,7 +206,7 @@ app.get('/api/meta', async (c) => {
     .bind(dayKey(Date.now()))
     .first<{ count: number }>();
   const r = await c.env.DB.prepare(
-    "SELECT num_step, AVG(rtf) AS avg_rtf FROM (SELECT num_step, rtf FROM jobs WHERE status = 'done' AND rtf IS NOT NULL ORDER BY created_at DESC LIMIT 30) GROUP BY num_step",
+    "SELECT num_step, AVG(rtf) AS avg_rtf FROM (SELECT num_step, rtf FROM jobs WHERE status = 'done' AND mode != 'stt' AND rtf IS NOT NULL ORDER BY created_at DESC LIMIT 30) GROUP BY num_step",
   ).all<{ num_step: number; avg_rtf: number }>();
   const rtfByStep: Record<string, number> = {};
   for (const row of r.results) rtfByStep[String(row.num_step)] = Number(row.avg_rtf.toFixed(3));
@@ -312,12 +347,8 @@ app.post('/api/jobs', async (c) => {
 
   if (!c.env.GITHUB_DISPATCH_TOKEN) return bad(c, 503, 'GITHUB_DISPATCH_TOKEN belum diatur');
 
-  // Kuota harian atomik.
   const day = dayKey(Date.now());
-  const q = await c.env.DB.prepare(
-    'INSERT INTO quota (day, count) VALUES (?, 1) ON CONFLICT(day) DO UPDATE SET count = count + 1 WHERE count < ? RETURNING count',
-  ).bind(day, Number(c.env.DAILY_QUOTA)).first<{ count: number }>();
-  if (!q) return bad(c, 429, `Kuota harian habis (${c.env.DAILY_QUOTA} job/hari)`);
+  if (!(await takeQuota(c.env, day))) return bad(c, 429, `Kuota harian habis (${c.env.DAILY_QUOTA} job/hari)`);
 
   const id = crypto.randomUUID();
   try {
@@ -346,19 +377,47 @@ app.post('/api/jobs', async (c) => {
     return bad(c, 500, 'Gagal menyimpan job');
   }
 
-  let status = 0;
+  return startJob(c, id, day);
+});
+
+// Suara ke teks (Whisper): memakai antrean dan kuota yang sama. Audio disimpan di refs/{id}/
+// sehingga ikut terhapus lewat DELETE /api/jobs/:id.
+app.post('/api/transcribe', async (c) => {
+  let form: FormData;
   try {
-    status = await dispatchRender(c.env, id);
+    form = await c.req.formData();
   } catch {
-    status = -1;
+    return bad(c, 400, 'Form tidak valid');
   }
-  if (status !== 204) {
-    const msg = `Gagal memicu render (GitHub HTTP ${status})`;
-    await failJob(c.env, id, msg);
+  const language = String(form.get('language') ?? 'id').trim();
+  const audio = form.get('audio');
+  if (!STT_LANGS.has(language)) return bad(c, 400, 'Kode bahasa tidak valid');
+  if (!(audio instanceof File) || audio.size === 0) return bad(c, 400, 'File audio wajib diisi');
+  if (audio.size > MAX_STT_BYTES) return bad(c, 400, 'File audio maksimal 20 MB');
+  if (!c.env.GITHUB_DISPATCH_TOKEN) return bad(c, 503, 'GITHUB_DISPATCH_TOKEN belum diatur');
+
+  const day = dayKey(Date.now());
+  if (!(await takeQuota(c.env, day))) return bad(c, 429, `Kuota harian habis (${c.env.DAILY_QUOTA} job/hari)`);
+
+  const id = crypto.randomUUID();
+  try {
+    const refKey = `refs/${id}/audio.${refExt(audio)}`;
+    await c.env.BUCKET.put(refKey, await audio.arrayBuffer(), {
+      httpMetadata: { contentType: audio.type || 'application/octet-stream' },
+    });
+    const input = { mode: 'stt', language, ref_key: refKey, filename: audio.name.slice(0, 120) };
+    await c.env.BUCKET.put(`jobs/${id}/input.json`, JSON.stringify(input), {
+      httpMetadata: { contentType: 'application/json' },
+    });
+    const t = nowSec();
+    await c.env.DB.prepare(
+      "INSERT INTO jobs (id, status, mode, num_step, chars, progress_done, progress_total, created_at, updated_at) VALUES (?, 'queued', 'stt', 0, 0, 0, 0, ?, ?)",
+    ).bind(id, t, t).run();
+  } catch {
     await refundQuota(c.env, day);
-    return c.json({ error: msg, job_id: id }, 502);
+    return bad(c, 500, 'Gagal menyimpan job');
   }
-  return c.json({ job_id: id }, 201);
+  return startJob(c, id, day);
 });
 
 // Daftar hasil suara persisten. Passcode middleware di atas melindungi seluruh data.
@@ -369,11 +428,13 @@ app.get('/api/jobs', async (c) => {
     'SELECT * FROM jobs ORDER BY created_at DESC LIMIT ?',
   ).bind(limit).all<JobRow>();
   const items = await Promise.all(rows.results.map(async (row) => {
-    const [input, audio] = await Promise.all([
+    const [input, audio, srt] = await Promise.all([
       readInput(c.env, row.id),
       c.env.BUCKET.head(`jobs/${row.id}/output.mp3`),
+      c.env.BUCKET.head(`jobs/${row.id}/output.srt`),
     ]);
-    const sourceText = typeof input?.text === 'string' ? input.text : '';
+    const source = row.mode === 'stt' ? input?.filename : input?.text;
+    const sourceText = typeof source === 'string' ? source : '';
     return {
       ...publicJob(row),
       text: sourceText,
@@ -381,6 +442,7 @@ app.get('/api/jobs', async (c) => {
       language: typeof input?.language === 'string' ? input.language : 'id',
       speed: typeof input?.speed === 'number' ? input.speed : 1,
       hasAudio: Boolean(audio),
+      hasSrt: Boolean(srt),
     };
   }));
   return c.json({ items, count: items.length, limit });
@@ -415,19 +477,31 @@ app.delete('/api/jobs/:id', async (c) => {
   return c.json({ ok: true });
 });
 
-app.get('/api/jobs/:id/audio', async (c) => {
-  const id = c.req.param('id');
-  if (!UUID_RE.test(id)) return bad(c, 404, 'Tidak ditemukan');
-  const fmt = c.req.query('fmt') === 'wav' ? 'wav' : 'mp3';
+async function sendResult(c: C, id: string, fmt: string, missing: string) {
   const obj = await c.env.BUCKET.get(`jobs/${id}/output.${fmt}`);
-  if (!obj) return bad(c, 404, 'Audio belum tersedia atau sudah dihapus');
+  if (!obj) return bad(c, 404, missing);
   return new Response(obj.body, {
     headers: {
-      'Content-Type': fmt === 'mp3' ? 'audio/mpeg' : 'audio/wav',
+      'Content-Type': RESULT_TYPES[fmt],
       'Content-Length': String(obj.size),
       'Cache-Control': 'private, no-store',
     },
   });
+}
+
+app.get('/api/jobs/:id/audio', async (c) => {
+  const id = c.req.param('id');
+  if (!UUID_RE.test(id)) return bad(c, 404, 'Tidak ditemukan');
+  const fmt = c.req.query('fmt') === 'wav' ? 'wav' : 'mp3';
+  return sendResult(c, id, fmt, 'Audio belum tersedia atau sudah dihapus');
+});
+
+// Subtitle SRT (TTS dan suara ke teks) serta transkrip TXT.
+app.get('/api/jobs/:id/text', async (c) => {
+  const id = c.req.param('id');
+  if (!UUID_RE.test(id)) return bad(c, 404, 'Tidak ditemukan');
+  const fmt = c.req.query('fmt') === 'srt' ? 'srt' : 'txt';
+  return sendResult(c, id, fmt, 'File belum tersedia atau sudah dihapus');
 });
 
 // ---- Internal ----
@@ -496,12 +570,12 @@ app.put('/api/internal/jobs/:id/result', async (c) => {
   const id = c.req.param('id');
   if (!UUID_RE.test(id)) return bad(c, 404, 'Tidak ditemukan');
   const fmt = c.req.query('fmt');
-  if (fmt !== 'mp3' && fmt !== 'wav') return bad(c, 400, 'fmt harus mp3 atau wav');
+  if (!fmt || !Object.hasOwn(RESULT_TYPES, fmt)) return bad(c, 400, 'fmt harus mp3, wav, srt, atau txt');
   const len = Number(c.req.header('content-length') ?? 0);
   if (!c.req.raw.body || !(len > 0)) return bad(c, 400, 'Body kosong atau tanpa Content-Length');
   if (len > MAX_RESULT_BYTES) return bad(c, 413, 'Hasil terlalu besar');
   await c.env.BUCKET.put(`jobs/${id}/output.${fmt}`, c.req.raw.body, {
-    httpMetadata: { contentType: fmt === 'mp3' ? 'audio/mpeg' : 'audio/wav' },
+    httpMetadata: { contentType: RESULT_TYPES[fmt] },
   });
   return c.json({ ok: true, bytes: len });
 });
@@ -514,10 +588,12 @@ app.post('/api/internal/jobs/:id/status', async (c) => {
     .catch(() => null);
   if (!b) return bad(c, 400, 'JSON tidak valid');
   if (b.status === 'done') {
-    const head = await c.env.BUCKET.head(`jobs/${id}/output.mp3`);
+    const job = await c.env.DB.prepare('SELECT mode FROM jobs WHERE id = ?').bind(id).first<{ mode: string }>();
+    const stt = job?.mode === 'stt';
+    const head = await c.env.BUCKET.head(`jobs/${id}/output.${stt ? 'txt' : 'mp3'}`);
     if (!head) {
-      await failJob(c.env, id, 'Hasil audio tidak ditemukan setelah render');
-      return bad(c, 409, 'MP3 belum diunggah');
+      await failJob(c.env, id, stt ? 'Transkrip tidak ditemukan' : 'Hasil audio tidak ditemukan setelah render');
+      return bad(c, 409, 'Hasil belum diunggah');
     }
     await c.env.DB.prepare(
       "UPDATE jobs SET status = 'done', progress_done = progress_total, error = NULL, audio_sec = ?, elapsed_sec = ?, rtf = ?, updated_at = ? WHERE id = ? AND status = 'running'",
