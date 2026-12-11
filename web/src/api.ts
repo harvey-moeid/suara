@@ -24,6 +24,8 @@ export interface AudioLibraryItem extends Job {
   speed: number;
   hasAudio: boolean;
   hasSrt: boolean;
+  // Whisper JSON (timestamp per kata), hanya ada bila job dibuat dengan wordTimestamps.
+  hasJson?: boolean;
 }
 
 // Suara referensi yang disimpan; hanya terhapus lewat tombol Hapus suara.
@@ -55,6 +57,8 @@ export interface SubmitPayload {
   refName: string;
   // Bila diisi (mode clone), server memakai suara tersimpan dan mengabaikan unggahan ref.
   voiceId?: string;
+  // Minta Whisper JSON dengan timestamp per kata (menambah waktu render).
+  wordTimestamps?: boolean;
 }
 
 export class AuthError extends Error {}
@@ -135,6 +139,7 @@ export async function submitJob(p: SubmitPayload): Promise<{ job_id: string }> {
   fd.set('instruct', p.instruct);
   fd.set('ref_text', p.refText);
   fd.set('consent', p.consent ? 'true' : 'false');
+  if (p.wordTimestamps) fd.set('word_timestamps', 'true');
   if (p.voiceId) fd.set('voice_id', p.voiceId);
   else if (p.ref) fd.set('ref', p.ref, p.refName);
   return parse<{ job_id: string }>(await call('/api/jobs', { method: 'POST', body: fd }));
@@ -157,7 +162,7 @@ export async function submitTranscribe(audio: Blob, name: string, language: stri
   return parse<{ job_id: string }>(await call('/api/transcribe', { method: 'POST', body: fd }));
 }
 
-export async function fetchText(id: string, fmt: 'txt' | 'srt'): Promise<string> {
+export async function fetchText(id: string, fmt: 'txt' | 'srt' | 'json'): Promise<string> {
   const res = await call(`/api/jobs/${id}/text?fmt=${fmt}`);
   if (!res.ok) {
     const data: unknown = await res.json().catch(() => ({}));
