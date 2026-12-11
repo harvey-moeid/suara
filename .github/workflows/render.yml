@@ -29,6 +29,7 @@ jobs:
       nshards: ${{ steps.plan.outputs.nshards }}
       whisper: ${{ steps.plan.outputs.whisper }}
       stt: ${{ steps.plan.outputs.stt }}
+      align: ${{ steps.plan.outputs.align }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
@@ -115,19 +116,30 @@ jobs:
             -H "Authorization: Bearer $JOB_TOKEN" -H 'Content-Type: application/json' \
             -d "{\"error\":\"Render gagal atau dibatalkan (lihat log Actions)\",\"job_id\":\"$JOB_ID\",\"scope\":\"job\"}" || true
 
-  # 3) Gabungkan semua potongan (ffmpeg saja, tanpa torch), unggah hasil, tandai selesai.
+  # 3) Gabungkan semua potongan, (opsional) Whisper per kata, unggah hasil, tandai selesai.
+  # Tanpa timestamp kata: hanya Python + ffmpeg (ringan). Dengan timestamp kata (align=true): torch + Whisper.
   finalize:
     needs: [plan, shard]
     if: needs.plan.outputs.nshards != '0'
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v7
+
+      # Whisper JSON: setup-tts sudah memasang Python, ffmpeg, torch, dan cache model Whisper (tanpa model OmniVoice).
+      - uses: ./.github/actions/setup-tts
+        if: needs.plan.outputs.align == 'true'
+        with:
+          whisper: 'true'
+          omnivoice-model: 'false'
+
       - uses: actions/setup-python@v7
+        if: needs.plan.outputs.align != 'true'
         with:
           python-version: '3.11'
 
       - name: ffmpeg
+        if: needs.plan.outputs.align != 'true'
         run: |
           if ! command -v ffmpeg >/dev/null 2>&1 || ! command -v ffprobe >/dev/null 2>&1; then
             sudo apt-get install -y -qq --no-install-recommends ffmpeg || {

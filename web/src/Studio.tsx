@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { AuthError, deleteJob, fetchAudio, getJob, submitJob } from './api';
+import { AuthError, deleteJob, fetchAudio, fetchText, getJob, submitJob } from './api';
 import type { AudioLibraryItem, Job, Meta, Mode, SubmitPayload, Voice } from './api';
 import { errMsg, fmtDur, MODE_LABEL } from './format';
 import type { View } from './nav';
@@ -45,10 +45,22 @@ interface StudioProps {
   refreshLibrary: () => Promise<void>;
 }
 
+// Unduh Whisper JSON (timestamp per kata) sebagai file; diambil lewat fetch berheader passcode.
+async function saveWhisperJson(id: string): Promise<void> {
+  const body = await fetchText(id, 'json');
+  const url = URL.createObjectURL(new Blob([body], { type: 'application/json' }));
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `suara-${id.slice(0, 8)}.json`;
+  a.click();
+  window.setTimeout(() => URL.revokeObjectURL(url), 10000);
+}
+
 // Logika generator tidak diubah dari versi sebelumnya. Perbedaan Phase 1:
 // meta/library kini datang dari props (hook bersama), tab dikendalikan shell, dan kelas visual memakai design tokens.
 // Suara tersimpan: di mode clone, pengguna bisa memilih suara tersimpan (voiceId) alih-alih unggah ulang referensi.
 // Hapus manual: tiap hasil di tab Hasil suara punya tombol Hapus (tidak ada pembersihan otomatis).
+// Whisper JSON: kotak centang "Timestamp per kata" meminta output.json (lihat docs/word-timestamps.md).
 export default function Studio({
   view,
   onNavigate,
@@ -70,6 +82,7 @@ export default function Studio({
   const [age, setAge] = useState('');
   const [pitch, setPitch] = useState('');
   const [whisper, setWhisper] = useState(false);
+  const [wordTs, setWordTs] = useState(false);
   const [refText, setRefText] = useState('');
   const [consent, setConsent] = useState(false);
   const [ref, setRef] = useState<RefState | null>(null);
@@ -274,6 +287,7 @@ export default function Studio({
       ref: mode === 'clone' && !voiceId && ref ? ref.blob : null,
       refName: ref?.name ?? 'ref',
       voiceId: mode === 'clone' ? voiceId : '',
+      wordTimestamps: wordTs,
     });
   };
 
@@ -314,6 +328,8 @@ export default function Studio({
 
   const pct = job && job.progress.total > 0 ? Math.round((job.progress.done / job.progress.total) * 100) : 0;
   const busy = submitting || (!!job && (job.status === 'queued' || job.status === 'running'));
+  // hasJson datang dari daftar hasil (diperbarui otomatis saat job selesai).
+  const activeHasJson = !!job && library.some((i) => i.id === job.id && i.hasJson);
 
   return (
     <div className="space-y-4">
@@ -415,6 +431,14 @@ export default function Studio({
           <input id="speed" type="range" min={0.7} max={1.3} step={0.05} value={speed} onChange={(e) => setSpeed(Number(e.target.value))} className="w-full" />
         </div>
 
+        <label className="mt-3 flex items-start gap-3 text-sm">
+          <input type="checkbox" className="mt-1 h-5 w-5" checked={wordTs} onChange={(e) => setWordTs(e.target.checked)} />
+          <span>
+            Timestamp per kata (Whisper JSON)
+            <span className="block text-xs text-muted">Menghasilkan file JSON dengan waktu tiap kata dari Whisper. Menambah waktu render dan memuat model Whisper (~1,6 GB, di-cache).</span>
+          </span>
+        </label>
+
         {estimate() && <p className="mt-3 text-xs text-muted">{estimate()}</p>}
         {meta && <p className="mt-1 text-xs text-muted">Kuota hari ini: {meta.quotaUsed}/{meta.quotaMax} job</p>}
         {formErr && <p role="alert" className="mt-3 text-sm text-bad">{formErr}</p>}
@@ -438,9 +462,12 @@ export default function Studio({
             <div className="space-y-3">
               <p className="text-ok">Selesai. Audio {job.audioSec ? fmtDur(job.audioSec) : ''}, render {job.elapsedSec ? fmtDur(job.elapsedSec) : ''}{job.rtf ? ` (RTF ${job.rtf})` : ''}.</p>
               {mp3Url ? <audio controls src={mp3Url} className="w-full" /> : <p className="text-sm text-muted">Memuat audio...</p>}
-              <div className="flex gap-2">
+              <div className="flex flex-wrap gap-2">
                 {mp3Url && <a className={`${BTN_SECONDARY} text-center`} href={mp3Url} download={`omnivoice-${job.id.slice(0, 8)}.mp3`}>Unduh MP3</a>}
                 <button type="button" className={BTN_SECONDARY} onClick={() => void downloadWav()}>Unduh WAV</button>
+                {activeHasJson && (
+                  <button type="button" className={BTN_SECONDARY} onClick={() => void saveWhisperJson(job.id).catch((e) => setJobErr(errMsg(e)))}>Unduh JSON</button>
+                )}
               </div>
             </div>
           )}
@@ -499,6 +526,9 @@ export default function Studio({
                         window.setTimeout(() => URL.revokeObjectURL(url), 10000);
                       } catch (e) { onLibraryError(errMsg(e)); }
                     }}>Unduh WAV</button>
+                    {item.hasJson && (
+                      <button type="button" className={BTN_SECONDARY} onClick={() => void saveWhisperJson(item.id).catch((e) => onLibraryError(errMsg(e)))}>Unduh JSON</button>
+                    )}
                   </div>
                 ) : item.status === 'failed' ? (
                   <p className="mt-2 text-xs text-bad">{item.error || 'Render gagal'}</p>
