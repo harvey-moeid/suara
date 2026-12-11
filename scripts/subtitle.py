@@ -4,6 +4,8 @@ Dua pemakai:
   - hasil TTS: waktu tiap potongan diketahui dari durasi WAV-nya; waktu di dalam potongan
     diperkirakan sebanding dengan panjang teks.
   - suara ke teks: segmen bertimestamp dari Whisper.
+
+Selain SRT, `whisper_json` mengubah keluaran Whisper per kata menjadi JSON bergaya OpenAI verbose_json.
 """
 from __future__ import annotations
 
@@ -12,6 +14,9 @@ import re
 from expressive import NONVERBAL_TAGS, normalize_expressive
 
 MAX_CUE_CHARS = 42  # satu baris yang nyaman dibaca di layar ponsel
+MAX_SEG_CHARS = 80  # batas panjang satu segmen pada Whisper JSON
+# Kode bahasa form -> nama bahasa gaya Whisper/OpenAI (field "language" di verbose_json).
+WHISPER_LANG = {"id": "indonesian", "jv": "javanese", "ms": "malay", "en": "english"}
 
 _TAG_RE = re.compile(r"\[(?:%s)\]" % "|".join(sorted(map(re.escape, NONVERBAL_TAGS))), re.IGNORECASE)
 
@@ -111,3 +116,44 @@ def asr_srt(segments: list[dict], duration: float) -> str:
         end = min(max(start, float(end)), duration)
         cues.extend(spread(start, end, text))
     return to_srt(cues)
+
+
+def whisper_json(words: list[dict], duration: float, language: str) -> dict:
+    """words: keluaran pipeline Whisper dengan return_timestamps="word",
+    [{"timestamp": (mulai, selesai|None), "text": str}], dalam detik.
+
+    Hasil: JSON bergaya OpenAI verbose_json (task, language, duration, text, segments[], words[]).
+    Segmen dibentuk dari kata: dipotong di akhir kalimat (. ! ?) atau bila melewati MAX_SEG_CHARS.
+    """
+    out: list[dict] = []
+    for k, w in enumerate(words):
+        text = str(w.get("text") or "").strip()
+        if not text:
+            continue
+        start, end = w.get("timestamp") or (None, None)
+        if start is None:
+            start = out[-1]["end"] if out else 0.0
+        if end is None:  # Whisper kadang tidak memberi akhir untuk kata terakhir
+            nxt = next((x["timestamp"][0] for x in words[k + 1:]
+                        if x.get("timestamp") and x["timestamp"][0] is not None), None)
+            end = nxt if nxt is not None else duration
+        start = min(max(0.0, float(start)), duration)
+        end = min(max(start, float(end)), duration)
+        out.append({"word": text, "start": round(start, 3), "end": round(end, 3)})
+
+    segments: list[dict] = []
+    cur: list[dict] = []
+
+    def flush() -> None:
+        if cur:
+            segments.append({"id": len(segments), "start": cur[0]["start"], "end": cur[-1]["end"],
+                             "text": " ".join(x["word"] for x in cur), "words": list(cur)})
+            cur.clear()
+
+    for w in out:
+        cur.append(w)
+        if w["word"].endswith((".", "!", "?")) or sum(len(x["word"]) + 1 for x in cur) >= MAX_SEG_CHARS:
+            flush()
+    flush()
+    return {"task": "transcribe", "language": WHISPER_LANG.get(language, language), "duration": round(duration, 3),
+            "text": " ".join(x["word"] for x in out), "segments": segments, "words": out}
