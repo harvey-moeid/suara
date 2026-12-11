@@ -1,9 +1,10 @@
-import type { Mode } from './api';
+import type { JobMode } from './api';
 
-export const MODE_LABEL: Record<Mode, string> = {
+export const MODE_LABEL: Record<JobMode, string> = {
   auto: 'Otomatis',
   clone: 'Clone suara',
   design: 'Desain suara',
+  stt: 'Suara ke teks',
 };
 
 export function fmtDur(sec: number): string {

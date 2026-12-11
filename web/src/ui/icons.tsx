@@ -105,6 +105,12 @@ export const ClockIcon = (p: IconProps) => (
   </Svg>
 );
 
+export const TextIcon = (p: IconProps) => (
+  <Svg {...p}>
+    <path d="M4 6h16M4 12h16M4 18h10" />
+  </Svg>
+);
+
 export const ListIcon = (p: IconProps) => (
   <Svg {...p}>
     <path d="M8 6h13" />
