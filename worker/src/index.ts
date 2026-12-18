@@ -44,7 +44,9 @@ type VoiceRow = {
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const MODES = new Set(['auto', 'clone', 'design']);
-const STEPS = new Set([8, 16, 32]);
+// Langkah difusi. Bawaan harus sama dengan DEFAULT_NUM_STEP di scripts/render.py dan numStep awal di web/src/Studio.tsx.
+const STEPS = new Set([8, 12, 16, 32]);
+const DEFAULT_NUM_STEP = 12;
 // Atribut voice design yang valid (diverifikasi dari kode omnivoice 0.2.1).
 const DESIGN_ATTRS = new Set([
   'male', 'female',
@@ -54,6 +56,8 @@ const DESIGN_ATTRS = new Set([
 ]);
 const MAX_REF_BYTES = 10 * 1024 * 1024;
 const MAX_STT_BYTES = 20 * 1024 * 1024;
+// Batas transkrip referensi hasil Whisper otomatis (tahap refasr). Sama dengan MAX_AUTO_REF_TEXT di scripts/render.py.
+const MAX_AUTO_REF_TEXT = 1000;
 // Bahasa untuk suara ke teks; harus sama dengan ASR_LANGS di scripts/render.py.
 const STT_LANGS = new Set(['id', 'jv', 'ms', 'en', 'auto']);
 // Format hasil job. TTS: mp3 + wav + srt (+ json bila word_timestamps). Suara ke teks: txt + srt.
@@ -305,7 +309,7 @@ app.post('/api/jobs', async (c) => {
   const text = String(form.get('text') ?? '').trim();
   const mode = String(form.get('mode') ?? 'auto');
   const language = String(form.get('language') ?? 'id').trim();
-  const numStep = Number(form.get('num_step') ?? 16);
+  const numStep = Number(form.get('num_step') ?? DEFAULT_NUM_STEP);
   const speed = Number(form.get('speed') ?? 1);
   const rawInstruct = String(form.get('instruct') ?? '');
   const refText = String(form.get('ref_text') ?? '').trim();
@@ -320,7 +324,7 @@ app.post('/api/jobs', async (c) => {
   if (text.length > maxChars) return bad(c, 400, `Teks terlalu panjang (maks ${maxChars} karakter)`);
   if (!MODES.has(mode)) return bad(c, 400, 'Mode tidak dikenal');
   if (!/^[a-z]{2,3}$/.test(language)) return bad(c, 400, 'Kode bahasa tidak valid');
-  if (!STEPS.has(numStep)) return bad(c, 400, 'num_step harus 8, 16, atau 32');
+  if (!STEPS.has(numStep)) return bad(c, 400, 'num_step harus 8, 12, 16, atau 32');
   if (!(speed >= 0.5 && speed <= 2)) return bad(c, 400, 'Kecepatan harus 0.5 - 2');
   if (refText.length > 500) return bad(c, 400, 'Transkrip referensi terlalu panjang');
 
@@ -542,6 +546,26 @@ app.get('/api/internal/jobs/:id/input', async (c) => {
   if (!UUID_RE.test(id)) return bad(c, 404, 'Tidak ditemukan');
   const input = await readInput(c.env, id);
   return input ? c.json(input) : bad(c, 404, 'Input tidak ditemukan');
+});
+
+// Transkrip referensi dibuat SEKALI oleh tahap refasr (Whisper) lalu disimpan ke input job, sehingga runner render
+// paralel membacanya lewat /input dan tidak menjalankan Whisper masing-masing. Hanya mengisi ref_text yang masih kosong.
+app.post('/api/internal/jobs/:id/ref-text', async (c) => {
+  const id = c.req.param('id');
+  if (!UUID_RE.test(id)) return bad(c, 404, 'Tidak ditemukan');
+  const b = await c.req.json<{ ref_text?: unknown }>().catch((): { ref_text?: unknown } => ({}));
+  const text = typeof b.ref_text === 'string' ? b.ref_text.trim() : '';
+  if (!text || text.length > MAX_AUTO_REF_TEXT) return bad(c, 400, 'ref_text tidak valid');
+  const job = await c.env.DB.prepare('SELECT status FROM jobs WHERE id = ?').bind(id).first<{ status: string }>();
+  if (!job || job.status !== 'running') return bad(c, 409, 'Job tidak sedang berjalan');
+  const input = await readInput(c.env, id);
+  if (!input) return bad(c, 404, 'Input tidak ditemukan');
+  if (input.mode !== 'clone') return bad(c, 409, 'Hanya untuk mode clone');
+  if (typeof input.ref_text === 'string' && input.ref_text.trim()) return c.json({ ok: true, kept: true });
+  await c.env.BUCKET.put(`jobs/${id}/input.json`, JSON.stringify({ ...input, ref_text: text }), {
+    httpMetadata: { contentType: 'application/json' },
+  });
+  return c.json({ ok: true });
 });
 
 app.get('/api/internal/jobs/:id/ref', async (c) => {
