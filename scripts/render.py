@@ -39,9 +39,13 @@ MAX_STT_SEC = 600.0  # batas audio untuk menu suara ke teks
 # Kode bahasa form -> bahasa Whisper. "auto" = Whisper menebak sendiri.
 ASR_LANGS = {"id": "indonesian", "jv": "javanese", "ms": "malay", "en": "english", "auto": None}
 UA = "omnivoice-studio-runner/1.0"
+# Langkah difusi bawaan bila job tidak menyebutkannya. Harus sama dengan bawaan di worker/src/index.ts dan web/src/Studio.tsx.
+DEFAULT_NUM_STEP = 12
 # Render paralel (hanya mode clone): satu job dibagi ke beberapa runner, tiap runner memegang potongan selang-seling.
-MAX_SHARDS = 4
-MIN_CHUNKS_PER_SHARD = 2  # potongan sedikit tidak sepadan dengan biaya menyalakan runner baru
+# Runner berjalan bersamaan, jadi waktu dinding = penyalaan + potongan terlama; membagi sampai satu potongan per runner
+# tidak memperlambat. Batas atas bisa diubah lewat variabel repo RENDER_SHARDS (maks 8, lihat stage_plan).
+MAX_SHARDS = 6
+MIN_CHUNKS_PER_SHARD = 1
 
 
 class JobError(Exception):
@@ -217,7 +221,7 @@ def generate_parts(inp: dict, work: Path, ref_wav: Path | None, progress, shard:
     progress(done_di_shard, jumlah_potongan_shard, total_semua_potongan)."""
     mode = str(inp.get("mode") or "auto")
     lang = str(inp.get("language") or "id")
-    num_step = int(inp.get("num_step") or 16)
+    num_step = int(inp.get("num_step") or DEFAULT_NUM_STEP)
     speed = float(inp.get("speed") or 1.0)
     instruct = str(inp.get("instruct") or "").strip()
     ref_text = str(inp.get("ref_text") or "").strip()
