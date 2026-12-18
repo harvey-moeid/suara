@@ -13,7 +13,9 @@ import { BTN, BTN_DANGER, BTN_PRIMARY, BTN_SECONDARY, BTN_WARN, CARD, FIELD, LAB
 import VoicePicker from './VoicePicker';
 
 const LANGS: [string, string][] = [['id', 'Indonesia'], ['jv', 'Jawa'], ['ms', 'Melayu'], ['en', 'Inggris']];
-const STEPS: [number, string][] = [[8, 'Draf (8)'], [16, 'Standar (16)'], [32, 'Terbaik (32)']];
+// Harus sama dengan STEPS di worker/src/index.ts. Bawaan (DEFAULT_NUM_STEP) = 12, sama dengan scripts/render.py.
+const STEPS: [number, string][] = [[8, 'Draf (8)'], [12, 'Cepat (12)'], [16, 'Standar (16)'], [32, 'Terbaik (32)']];
+const DEFAULT_NUM_STEP = 12;
 const GENDER: [string, string][] = [['', 'Bebas'], ['female', 'Perempuan'], ['male', 'Laki-laki']];
 const AGE: [string, string][] = [['', 'Bebas'], ['child', 'Anak'], ['teenager', 'Remaja'], ['young adult', 'Dewasa muda'], ['middle-aged', 'Paruh baya'], ['elderly', 'Lansia']];
 const PITCH: [string, string][] = [['', 'Bebas'], ['very low pitch', 'Sangat rendah'], ['low pitch', 'Rendah'], ['moderate pitch', 'Sedang'], ['high pitch', 'Tinggi'], ['very high pitch', 'Sangat tinggi']];
@@ -76,7 +78,7 @@ export default function Studio({
   const [text, setText] = useState('');
   const [mode, setMode] = useState<Mode>('auto');
   const [language, setLanguage] = useState('id');
-  const [numStep, setNumStep] = useState(16);
+  const [numStep, setNumStep] = useState(DEFAULT_NUM_STEP);
   const [speed, setSpeed] = useState(1);
   const [gender, setGender] = useState('');
   const [age, setAge] = useState('');
@@ -384,7 +386,7 @@ export default function Studio({
               <label className={LABEL} htmlFor="reftext">Transkrip referensi (opsional)</label>
               <textarea id="reftext" className={`${FIELD} min-h-20`} value={refText} onChange={(e) => setRefText(e.target.value)}
                 placeholder="Apa yang diucapkan di audio referensi" maxLength={500} />
-              <p className="mt-1 text-xs text-muted">Kosong = model Whisper menstranskripsi otomatis di runner. Itu menambah unduhan (~1,6 GB, hanya sekali lalu di-cache) dan waktu. Isi transkrip agar lebih cepat dan akurat.</p>
+              <p className="mt-1 text-xs text-muted">Kosong = model Whisper menstranskripsi otomatis di runner (sekali saja, lalu dibagikan ke semua runner render). Itu menambah unduhan (~1,6 GB, hanya sekali lalu di-cache) dan waktu. Isi transkrip agar lebih cepat dan akurat.</p>
             </div>
             {!voiceId && (
               <label className="flex items-start gap-3 text-sm">
