@@ -1,5 +1,5 @@
 name: setup-tts
-description: Siapkan Python 3.11, ffmpeg, PyTorch CPU, OmniVoice, dan cache model Hugging Face
+description: Siapkan Python 3.11, ffmpeg, venv (PyTorch CPU + OmniVoice, di-cache penuh), dan cache model Hugging Face
 
 inputs:
   whisper:
@@ -17,10 +17,9 @@ runs:
   using: composite
   steps:
     - uses: actions/setup-python@v7
+      id: py
       with:
         python-version: '3.11'
-        cache: pip
-        cache-dependency-path: scripts/requirements.txt
 
     - name: Paket sistem (ffmpeg, libsndfile)
       shell: bash
@@ -41,6 +40,36 @@ runs:
         lscpu | grep -E 'Model name' || true
         free -g | sed -n 1,2p
         df -h / | tail -1
+
+    # Seluruh venv (torch CPU, omnivoice, transformers, dst) di-cache, bukan hanya wheel pip.
+    # Kunci memuat versi Python persis (symlink venv menunjuk ke interpreter), requirements, dan file ini
+    # (versi torch dipatok di sini), jadi perubahan salah satunya otomatis membangun venv baru.
+    - name: Cache venv Python
+      id: venv
+      uses: actions/cache@v6
+      with:
+        path: .venv
+        key: venv-${{ runner.os }}-${{ runner.arch }}-py${{ steps.py.outputs.python-version }}-${{ hashFiles('scripts/requirements.txt', '.github/actions/setup-tts/action.yml') }}
+
+    - name: Siapkan venv (PyTorch CPU dan OmniVoice)
+      shell: bash
+      env:
+        VENV_HIT: ${{ steps.venv.outputs.cache-hit }}
+      run: |
+        # Pasang hanya bila cache miss, atau cache terpulihkan tetapi venv tidak bisa dipakai.
+        if [ "$VENV_HIT" = "true" ] && .venv/bin/python -c "import torch, omnivoice" >/dev/null 2>&1; then
+          echo "venv dipulihkan dari cache; pip install dilewati"
+        else
+          echo "venv belum ada atau rusak; membangun ulang"
+          rm -rf .venv
+          python -m venv .venv
+          .venv/bin/pip install --no-input torch==2.8.0 torchaudio==2.8.0 --index-url https://download.pytorch.org/whl/cpu
+          .venv/bin/pip install --no-input -r scripts/requirements.txt
+        fi
+        # Langkah-langkah berikutnya di job ini memakai python/pip dari venv.
+        echo "VIRTUAL_ENV=$GITHUB_WORKSPACE/.venv" >> "$GITHUB_ENV"
+        echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
+        .venv/bin/python -c "import torch, omnivoice; print('torch', torch.__version__)"
 
     - name: Revisi model Hugging Face
       id: hf
@@ -65,10 +94,3 @@ runs:
       with:
         path: .hf/hub/models--openai--whisper-large-v3-turbo
         key: hf-whisper-large-v3-turbo-v1
-
-    - name: Pasang PyTorch CPU dan OmniVoice
-      shell: bash
-      run: |
-        pip install torch==2.8.0 torchaudio==2.8.0 --index-url https://download.pytorch.org/whl/cpu
-        pip install -r scripts/requirements.txt
-        python -c "import torch, omnivoice; print('torch', torch.__version__)"
