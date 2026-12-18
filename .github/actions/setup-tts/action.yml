@@ -71,22 +71,51 @@ runs:
         echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
         .venv/bin/python -c "import torch, omnivoice; print('torch', torch.__version__)"
 
+    # Revisi model terbaru dipakai sebagai kunci cache. API Hugging Face kadang gagal sesaat, jadi diulang
+    # beberapa kali; bila tetap gagal, job TIDAK digagalkan: revisi tidak dipatok (rev=unresolved) dan
+    # cache model terakhir yang ada dipulihkan oleh langkah khusus di bawah (tanpa menyimpan entri baru).
     - name: Revisi model Hugging Face
       id: hf
       shell: bash
       run: |
-        REV=$(curl -fsS https://huggingface.co/api/models/k2-fsa/OmniVoice | python3 -c 'import sys,json;print(json.load(sys.stdin)["sha"])')
-        echo "Revisi model: $REV"
-        echo "HF_REV=$REV" >> "$GITHUB_ENV"
+        REV=""
+        for i in 1 2 3 4; do
+          REV=$(curl -fsS --max-time 20 https://huggingface.co/api/models/k2-fsa/OmniVoice \
+            | python3 -c 'import sys,json;print(json.load(sys.stdin)["sha"])' 2>/dev/null) || REV=""
+          if [[ "$REV" =~ ^[0-9a-f]{40}$ ]]; then
+            break
+          fi
+          REV=""
+          if [ "$i" -lt 4 ]; then
+            sleep $((i * 3))
+          fi
+        done
+        if [ -n "$REV" ]; then
+          echo "Revisi model: $REV"
+          echo "HF_REV=$REV" >> "$GITHUB_ENV"
+          echo "rev=$REV" >> "$GITHUB_OUTPUT"
+        else
+          echo "::warning::API Hugging Face tidak terjangkau; revisi model tidak dipatok dan cache model terakhir dipakai"
+          echo "HF_REV=" >> "$GITHUB_ENV"
+          echo "rev=unresolved" >> "$GITHUB_OUTPUT"
+        fi
         echo "HF_HOME=$GITHUB_WORKSPACE/.hf" >> "$GITHUB_ENV"
-        echo "rev=$REV" >> "$GITHUB_OUTPUT"
 
     - name: Cache model OmniVoice
-      if: inputs.omnivoice-model == 'true'
+      if: inputs.omnivoice-model == 'true' && steps.hf.outputs.rev != 'unresolved'
       uses: actions/cache@v6
       with:
         path: .hf/hub/models--k2-fsa--OmniVoice
         key: hf-omnivoice-${{ steps.hf.outputs.rev }}
+
+    # Fallback saat revisi tidak diketahui: hanya pulihkan (tanpa simpan) cache OmniVoice terbaru yang ada.
+    - name: Pulihkan model OmniVoice (revisi tidak terselesaikan)
+      if: inputs.omnivoice-model == 'true' && steps.hf.outputs.rev == 'unresolved'
+      uses: actions/cache/restore@v6
+      with:
+        path: .hf/hub/models--k2-fsa--OmniVoice
+        key: hf-omnivoice-unresolved
+        restore-keys: hf-omnivoice-
 
     - name: Cache model Whisper (clone tanpa transkrip, atau suara ke teks)
       if: inputs.whisper == 'true'
