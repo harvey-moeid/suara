@@ -9,6 +9,7 @@ Mode lokal (uji/benchmark tanpa Worker):
 from __future__ import annotations
 
 import argparse
+import gc
 import json
 import os
 import re
@@ -177,6 +178,14 @@ def get_model():
         _LOAD_SEC = time.time() - t0
         log(f"Model dimuat dalam {_LOAD_SEC:.1f} dtk (threads={torch.get_num_threads()})")
     return _MODEL
+
+
+def release_model() -> None:
+    """Lepas model OmniVoice dari memori. Dipanggil sebelum Whisper per potongan di shard,
+    karena potongan audio sudah jadi dan model TTS tidak dibutuhkan lagi (hemat RAM runner)."""
+    global _MODEL
+    _MODEL = None
+    gc.collect()
 
 
 # ------------------------------------------------------------------ render
@@ -376,20 +385,29 @@ def run_whisper(wav: Path, lang: str) -> dict:
     return asr({"raw": audio, "sampling_rate": ASR_SR}, return_timestamps=True, generate_kwargs=gen)
 
 
-def run_whisper_words(wav: Path, lang: str) -> list[dict]:
-    """Whisper dengan timestamp per kata. Kembalikan [{"timestamp": (mulai, selesai|None), "text": str}].
+def load_asr_words():
+    """Muat pipeline Whisper untuk timestamp per kata (sekali per proses, bisa dipakai berkali-kali).
     chunk_length_s=30: audio lebih panjang dari 30 detik diproses bertahap (dibutuhkan untuk timestamp kata)."""
-    import numpy as np
     import torch
     from transformers import pipeline
 
     torch.set_num_threads(os.cpu_count() or 4)
-    with wave.open(str(wav), "rb") as w:
-        audio = np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16).astype(np.float32) / 32768.0
     t0 = time.time()
     asr = pipeline("automatic-speech-recognition", model=ASR_MODEL_ID, device="cpu", dtype=torch.float32,
                    chunk_length_s=30)
     log(f"Whisper dimuat dalam {time.time() - t0:.1f} dtk")
+    return asr
+
+
+def run_whisper_words(wav: Path, lang: str, asr=None) -> list[dict]:
+    """Whisper dengan timestamp per kata. Kembalikan [{"timestamp": (mulai, selesai|None), "text": str}].
+    `asr` = pipeline dari load_asr_words(); bila kosong, dimuat di sini (mode lokal)."""
+    import numpy as np
+
+    with wave.open(str(wav), "rb") as w:
+        audio = np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16).astype(np.float32) / 32768.0
+    if asr is None:
+        asr = load_asr_words()
     gen = {"task": "transcribe"}
     if ASR_LANGS.get(lang):
         gen["language"] = ASR_LANGS[lang]
@@ -399,6 +417,8 @@ def run_whisper_words(wav: Path, lang: str) -> list[dict]:
 
 def write_word_json(inp: dict, wav: Path, work: Path) -> Path | None:
     """Whisper JSON (timestamp per kata) dari audio hasil akhir. Gagal tidak boleh menggagalkan audio.
+    Dipakai mode lokal/satu proses; di render paralel timestamp dibuat per potongan di tiap shard
+    (write_chunk_words) lalu digabung di finalize (merge_word_json).
     Isi transkrip sengaja tidak dicetak ke log (log Actions repo publik bisa dibaca siapa saja)."""
     try:
         wav16 = work / "words16.wav"
@@ -412,6 +432,88 @@ def write_word_json(inp: dict, wav: Path, work: Path) -> Path | None:
         return out
     except Exception as e:  # noqa: BLE001
         log(f"Whisper JSON gagal dibuat ({type(e).__name__}); audio tetap diunggah")
+        return None
+
+
+# ------------------------------------------------------------------ timestamp kata per potongan (render paralel)
+def chunk_words(words: list[dict], dur: float) -> list[list]:
+    """Rapikan keluaran Whisper satu potongan jadi [[mulai, selesai, kata], ...] relatif ke awal potongan.
+    Waktu yang kosong diisi (mulai = akhir kata sebelumnya, akhir = mulai kata berikutnya atau akhir potongan)
+    dan semuanya dibatasi ke 0..dur."""
+    out: list[list] = []
+    for k, w in enumerate(words):
+        text = str(w.get("text") or "").strip()
+        if not text:
+            continue
+        start, end = w.get("timestamp") or (None, None)
+        if start is None:
+            start = out[-1][1] if out else 0.0
+        if end is None:
+            nxt = next((x["timestamp"][0] for x in words[k + 1:]
+                        if x.get("timestamp") and x["timestamp"][0] is not None), None)
+            end = nxt if nxt is not None else dur
+        start = min(max(0.0, float(start)), dur)
+        end = min(max(start, float(end)), dur)
+        out.append([round(start, 3), round(end, 3), text])
+    return out
+
+
+def write_chunk_words(parts: list[tuple[int, Path]], lang: str, parts_dir: Path, work: Path) -> list[int]:
+    """Dipanggil di tiap shard: Whisper per kata untuk potongan milik shard ini saja (paralel antar-runner).
+    Hasil per potongan ditulis ke parts_dir/w{indeks}.json. Kembalikan indeks potongan yang berhasil.
+    Gagal tidak boleh menggagalkan audio: finalize melewati JSON bila ada potongan yang kurang."""
+    done: list[int] = []
+    try:
+        asr = load_asr_words()
+    except Exception as e:  # noqa: BLE001
+        log(f"Whisper gagal dimuat ({type(e).__name__}); timestamp kata dilewati, audio tetap diunggah")
+        return done
+    t0 = time.time()
+    for gi, p in parts:
+        wav16 = work / f"w{gi:04d}.wav"
+        try:
+            r = run(["ffmpeg", "-nostdin", "-y", "-v", "error", "-i", str(p), "-vn", "-ac", "1",
+                     "-ar", str(ASR_SR), "-c:a", "pcm_s16le", str(wav16)])
+            if r.returncode != 0 or not wav16.exists():
+                raise JobError("Potongan tidak bisa dikonversi untuk Whisper")
+            dur = probe_duration(p)
+            words = chunk_words(run_whisper_words(wav16, lang, asr), dur)
+            (parts_dir / f"w{gi:04d}.json").write_text(
+                json.dumps({"dur": round(dur, 3), "words": words}, ensure_ascii=False), encoding="utf-8")
+            done.append(gi)
+        except Exception as e:  # noqa: BLE001
+            log(f"Timestamp kata potongan {gi + 1} gagal ({type(e).__name__}); audio tetap diunggah")
+        finally:
+            wav16.unlink(missing_ok=True)
+    # Isi transkrip sengaja tidak dicetak: log Actions repo publik bisa dibaca siapa saja.
+    log(f"Timestamp kata: {len(done)}/{len(parts)} potongan dalam {time.time() - t0:.1f} dtk")
+    return done
+
+
+def merge_word_json(lang: str, parts_dir: Path, metas: list[dict], order: list[int], files: list[Path],
+                    audio_sec: float, work: Path) -> Path | None:
+    """Gabungkan timestamp kata per potongan (dari semua shard) jadi satu Whisper JSON. Tanpa model:
+    tiap kata digeser sebesar durasi potongan sebelumnya ditambah jeda PAUSE_SEC (sama dengan assemble).
+    Bila ada potongan yang kata-katanya belum ada, JSON dilewati (audio tetap diunggah)."""
+    try:
+        have = {c for m in metas for c in m.get("words", [])}
+        if any(i not in have for i in order):
+            log("Whisper JSON dilewati: timestamp kata belum lengkap di semua potongan; audio tetap diunggah")
+            return None
+        words: list[dict] = []
+        t = 0.0
+        for i, f in zip(order, files):
+            data = json.loads((parts_dir / f"w{i:04d}.json").read_text(encoding="utf-8"))
+            for a, b, text in data["words"]:
+                words.append({"timestamp": (t + a, t + b), "text": text})
+            with wave.open(str(f), "rb") as w:
+                t += w.getnframes() / w.getframerate() + PAUSE_SEC
+        out = work / "output.json"
+        out.write_text(json.dumps(whisper_json(words, audio_sec, lang), ensure_ascii=False), encoding="utf-8")
+        log(f"Whisper JSON: {len(words)} kata digabung dari {len(order)} potongan")
+        return out
+    except Exception as e:  # noqa: BLE001
+        log(f"Whisper JSON gagal digabung ({type(e).__name__}); audio tetap diunggah")
         return None
 
 
@@ -593,7 +695,7 @@ def stage_plan(api: Api, jid: str) -> int:
             cap = MAX_SHARDS
         n = choose_shards(mode, len(chunks), cap)
         whisper = mode == "clone" and not str(inp.get("ref_text") or "").strip()
-        # Timestamp kata (opsional per job): tahap finalize butuh torch + Whisper hanya bila true.
+        # Timestamp kata (opsional per job): tiap shard menjalankan Whisper untuk potongannya sendiri bila true.
         align = bool(inp.get("word_timestamps"))
         log(f"Job {jid[:8]} mode={mode} num_step={inp.get('num_step')} chars={len(str(inp.get('text') or ''))} "
             f"potongan={len(chunks)} runner={n} whisper={whisper} align={align}")
@@ -612,7 +714,8 @@ def stage_plan(api: Api, jid: str) -> int:
 
 
 def stage_shard(api: Api, jid: str, idx: int, n: int, parts_dir: Path) -> int:
-    """Render potongan idx, idx+n, ... lalu tulis WAV + shard-{idx}.json ke parts_dir (diunggah sebagai artifact)."""
+    """Render potongan idx, idx+n, ... lalu tulis WAV + shard-{idx}.json ke parts_dir (diunggah sebagai artifact).
+    Bila job meminta timestamp kata, Whisper per kata juga dijalankan di sini untuk potongan milik shard ini."""
     parts_dir.mkdir(parents=True, exist_ok=True)
     work = Path(tempfile.mkdtemp(prefix="ref-"))
     try:
@@ -634,8 +737,13 @@ def stage_shard(api: Api, jid: str, idx: int, n: int, parts_dir: Path) -> int:
                 log(f"progress gagal terkirim ({type(e).__name__})")
 
         g = generate_parts(inp, parts_dir, ref_wav, progress, shard=(idx, n))
+        words_ok: list[int] = []
+        if inp.get("word_timestamps") and g["parts"]:
+            # Model TTS sudah tidak dibutuhkan; lepas dulu agar Whisper punya cukup RAM.
+            release_model()
+            words_ok = write_chunk_words(g["parts"], str(inp.get("language") or "id"), parts_dir, work)
         meta = {"shard": idx, "shards": n, "sr": g["sr"], "gen_sec": g["gen_sec"], "load_sec": g["load_sec"],
-                "total": g["total"], "chunks": [gi for gi, _ in g["parts"]]}
+                "total": g["total"], "chunks": [gi for gi, _ in g["parts"]], "words": words_ok}
         (parts_dir / f"shard-{idx}.json").write_text(json.dumps(meta))
         log(f"Runner {idx + 1}/{n} selesai: {len(meta['chunks'])} potongan, render {g['gen_sec']:.1f} dtk")
         return 0
@@ -684,10 +792,11 @@ def stage_finalize(api: Api, jid: str, n: int, parts_dir: Path) -> int:
                 api.upload(f"/api/internal/jobs/{jid}/result?fmt=srt", srt)
         except Exception as e:  # noqa: BLE001
             log(f"Subtitle SRT gagal diunggah ({type(e).__name__}); audio tetap tersedia")
-        # Whisper JSON (opsional per job) harus terunggah SEBELUM status done agar UI langsung melihatnya.
+        # Whisper JSON (opsional per job): timestamp kata sudah dibuat per potongan di tiap shard (paralel),
+        # di sini hanya digabung dengan offset. Harus terunggah SEBELUM status done agar UI langsung melihatnya.
         try:
             if isinstance(inp, dict) and inp.get("word_timestamps"):
-                wj = write_word_json(inp, a["wav"], work)
+                wj = merge_word_json(str(inp.get("language") or "id"), parts_dir, metas, order, files, audio_sec, work)
                 if wj:
                     api.upload(f"/api/internal/jobs/{jid}/result?fmt=json", wj)
         except Exception as e:  # noqa: BLE001
