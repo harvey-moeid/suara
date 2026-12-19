@@ -23,13 +23,14 @@ for total in range(0, 40):
         assert got == list(range(total)), (total, n, got)
 assert render.shard_indices(10, 1, 4) == [1, 5, 9]
 
-# ---- jumlah runner: hanya clone yang dibagi, minimal 2 potongan per runner
+# ---- jumlah runner: hanya clone yang dibagi, satu potongan per runner sampai batas MAX_SHARDS
+assert render.MIN_CHUNKS_PER_SHARD == 1
 assert render.choose_shards("auto", 40) == 1
 assert render.choose_shards("design", 40) == 1
 assert render.choose_shards("clone", 1) == 1
-assert render.choose_shards("clone", 3) == 1
-assert render.choose_shards("clone", 4) == 2
-assert render.choose_shards("clone", 8) == 4
+assert render.choose_shards("clone", 3) == 3
+assert render.choose_shards("clone", 4) == 4
+assert render.choose_shards("clone", 8) == render.MAX_SHARDS
 assert render.choose_shards("clone", 100) == render.MAX_SHARDS
 assert render.choose_shards("clone", 100, 2) == 2
 assert render.choose_shards("clone", 100, 1) == 1
