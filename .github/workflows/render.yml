@@ -77,10 +77,46 @@ jobs:
             -H "Authorization: Bearer $JOB_TOKEN" -H 'Content-Type: application/json' \
             -d "{\"error\":\"Transkripsi gagal atau dibatalkan (lihat log Actions)\",\"job_id\":\"$JOB_ID\",\"scope\":\"job\"}" || true
 
-  # 2) Render potongan selang-seling di beberapa runner bersamaan.
-  shard:
+  # 1b) Clone tanpa transkrip referensi: Whisper dijalankan SEKALI di sini, hasilnya disimpan ke input job.
+  # Shard lalu membaca ref_text dari input dan tidak memuat Whisper masing-masing. Tahap ini tidak boleh
+  # menggagalkan job: bila gagal, shard memakai jalur lama (Whisper sendiri), hanya lebih lambat.
+  refasr:
     needs: plan
-    if: needs.plan.outputs.nshards != '0'
+    if: needs.plan.outputs.nshards != '0' && needs.plan.outputs.whisper == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      ok: ${{ steps.ref.outputs.ok }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: ./.github/actions/setup-tts
+        with:
+          whisper: 'true'
+          omnivoice-model: 'false'
+
+      - name: Transkripsi referensi (sekali untuk semua runner)
+        id: ref
+        continue-on-error: true
+        env:
+          JOB_TOKEN: ${{ secrets.JOB_TOKEN }}
+        run: python scripts/refasr.py
+
+      # Hanya saat dibatalkan. Kegagalan tahap ini sengaja tidak menggagalkan job (shard punya jalur cadangan).
+      - name: Tandai gagal bila dibatalkan
+        if: cancelled()
+        env:
+          JOB_TOKEN: ${{ secrets.JOB_TOKEN }}
+        run: |
+          curl -sS -X POST "$WORKER_URL/api/internal/fail-running" \
+            -H "Authorization: Bearer $JOB_TOKEN" -H 'Content-Type: application/json' \
+            -d "{\"error\":\"Render dibatalkan (lihat log Actions)\",\"job_id\":\"$JOB_ID\",\"scope\":\"job\"}" || true
+
+  # 2) Render potongan selang-seling di beberapa runner bersamaan.
+  # !cancelled() + syarat eksplisit: refasr boleh dilewati (bukan clone tanpa transkrip) atau gagal (jalur cadangan).
+  shard:
+    needs: [plan, refasr]
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.nshards != '0' && needs.refasr.result != 'cancelled' }}
     runs-on: ubuntu-latest
     timeout-minutes: 350
     strategy:
@@ -90,10 +126,10 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      # Whisper (~1,6 GB) hanya bila clone tanpa transkrip referensi; hasil cek dari tahap plan.
+      # Whisper (~1,6 GB) hanya bila clone tanpa transkrip DAN refasr tidak berhasil mengisi ref_text.
       - uses: ./.github/actions/setup-tts
         with:
-          whisper: ${{ needs.plan.outputs.whisper }}
+          whisper: ${{ needs.refasr.outputs.ok == 'true' && 'false' || needs.plan.outputs.whisper }}
 
       - name: Render bagian ${{ matrix.shard }}
         env:
