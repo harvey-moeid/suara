@@ -126,10 +126,11 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      # Whisper (~1,6 GB) hanya bila clone tanpa transkrip DAN refasr tidak berhasil mengisi ref_text.
+      # Whisper (~1,6 GB) dibutuhkan bila (a) job meminta timestamp kata (align): tiap shard membuat timestamp kata
+      # untuk potongannya sendiri secara paralel, atau (b) clone tanpa transkrip DAN refasr tidak berhasil mengisi ref_text.
       - uses: ./.github/actions/setup-tts
         with:
-          whisper: ${{ needs.refasr.outputs.ok == 'true' && 'false' || needs.plan.outputs.whisper }}
+          whisper: ${{ (needs.plan.outputs.align == 'true' || (needs.refasr.outputs.ok != 'true' && needs.plan.outputs.whisper == 'true')) && 'true' || 'false' }}
 
       - name: Render bagian ${{ matrix.shard }}
         env:
@@ -152,32 +153,23 @@ jobs:
             -H "Authorization: Bearer $JOB_TOKEN" -H 'Content-Type: application/json' \
             -d "{\"error\":\"Render gagal atau dibatalkan (lihat log Actions)\",\"job_id\":\"$JOB_ID\",\"scope\":\"job\"}" || true
 
-  # 3) Gabungkan semua potongan, (opsional) Whisper per kata, unggah hasil, tandai selesai.
-  # Tanpa timestamp kata: hanya Python + ffmpeg (ringan). Dengan timestamp kata (align=true): torch + Whisper.
+  # 3) Gabungkan semua potongan (dan timestamp kata per potongan dari tiap shard), unggah hasil, tandai selesai.
+  # Ringan: hanya Python + ffmpeg. Whisper tidak lagi dijalankan di sini (sudah per shard).
   # !cancelled() + syarat eksplisit: tanpa status function, GitHub menambahkan success() implisit yang ikut
   # menilai refasr (skipped saat bukan clone tanpa transkrip) sehingga finalize ter-skip padahal semua shard sukses.
   finalize:
     needs: [plan, shard]
     if: ${{ !cancelled() && needs.plan.result == 'success' && needs.shard.result == 'success' && needs.plan.outputs.nshards != '0' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
 
-      # Whisper JSON: setup-tts sudah memasang Python, ffmpeg, torch, dan cache model Whisper (tanpa model OmniVoice).
-      - uses: ./.github/actions/setup-tts
-        if: needs.plan.outputs.align == 'true'
-        with:
-          whisper: 'true'
-          omnivoice-model: 'false'
-
       - uses: actions/setup-python@v7
-        if: needs.plan.outputs.align != 'true'
         with:
           python-version: '3.11'
 
       - name: ffmpeg
-        if: needs.plan.outputs.align != 'true'
         run: |
           if ! command -v ffmpeg >/dev/null 2>&1 || ! command -v ffprobe >/dev/null 2>&1; then
             sudo apt-get install -y -qq --no-install-recommends ffmpeg || {
