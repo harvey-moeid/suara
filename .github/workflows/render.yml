@@ -154,9 +154,11 @@ jobs:
 
   # 3) Gabungkan semua potongan, (opsional) Whisper per kata, unggah hasil, tandai selesai.
   # Tanpa timestamp kata: hanya Python + ffmpeg (ringan). Dengan timestamp kata (align=true): torch + Whisper.
+  # !cancelled() + syarat eksplisit: tanpa status function, GitHub menambahkan success() implisit yang ikut
+  # menilai refasr (skipped saat bukan clone tanpa transkrip) sehingga finalize ter-skip padahal semua shard sukses.
   finalize:
     needs: [plan, shard]
-    if: needs.plan.outputs.nshards != '0'
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.shard.result == 'success' && needs.plan.outputs.nshards != '0' }}
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
