@@ -53,7 +53,7 @@ async function saveWhisperJson(id: string): Promise<void> {
   const url = URL.createObjectURL(new Blob([body], { type: 'application/json' }));
   const a = document.createElement('a');
   a.href = url;
-  a.download = `suara-${id.slice(0, 8)}.json`;
+  a.download = `mw-voice-${id.slice(0, 8)}.json`;
   a.click();
   window.setTimeout(() => URL.revokeObjectURL(url), 10000);
 }
@@ -299,7 +299,7 @@ export default function Studio({
       const url = await fetchAudio(job.id, 'wav');
       const a = document.createElement('a');
       a.href = url;
-      a.download = `omnivoice-${job.id.slice(0, 8)}.wav`;
+      a.download = `mw-voice-${job.id.slice(0, 8)}.wav`;
       a.click();
       setTimeout(() => URL.revokeObjectURL(url), 10000);
     } catch (e) {
@@ -465,7 +465,7 @@ export default function Studio({
               <p className="text-ok">Selesai. Audio {job.audioSec ? fmtDur(job.audioSec) : ''}, render {job.elapsedSec ? fmtDur(job.elapsedSec) : ''}{job.rtf ? ` (RTF ${job.rtf})` : ''}.</p>
               {mp3Url ? <audio controls src={mp3Url} className="w-full" /> : <p className="text-sm text-muted">Memuat audio...</p>}
               <div className="flex flex-wrap gap-2">
-                {mp3Url && <a className={`${BTN_SECONDARY} text-center`} href={mp3Url} download={`omnivoice-${job.id.slice(0, 8)}.mp3`}>Unduh MP3</a>}
+                {mp3Url && <a className={`${BTN_SECONDARY} text-center`} href={mp3Url} download={`mw-voice-${job.id.slice(0, 8)}.mp3`}>Unduh MP3</a>}
                 <button type="button" className={BTN_SECONDARY} onClick={() => void downloadWav()}>Unduh WAV</button>
                 {activeHasJson && (
                   <button type="button" className={BTN_SECONDARY} onClick={() => void saveWhisperJson(job.id).catch((e) => setJobErr(errMsg(e)))}>Unduh JSON</button>
@@ -517,14 +517,14 @@ export default function Studio({
                     <button type="button" className={BTN_SECONDARY} onClick={async () => {
                       try {
                         const url = await fetchAudio(item.id, 'mp3');
-                        const a = document.createElement('a'); a.href = url; a.download = `suara-${item.id.slice(0, 8)}.mp3`; a.click();
+                        const a = document.createElement('a'); a.href = url; a.download = `mw-voice-${item.id.slice(0, 8)}.mp3`; a.click();
                         window.setTimeout(() => URL.revokeObjectURL(url), 10000);
                       } catch (e) { onLibraryError(errMsg(e)); }
                     }}>Unduh MP3</button>
                     <button type="button" className={BTN_SECONDARY} onClick={async () => {
                       try {
                         const url = await fetchAudio(item.id, 'wav');
-                        const a = document.createElement('a'); a.href = url; a.download = `suara-${item.id.slice(0, 8)}.wav`; a.click();
+                        const a = document.createElement('a'); a.href = url; a.download = `mw-voice-${item.id.slice(0, 8)}.wav`; a.click();
                         window.setTimeout(() => URL.revokeObjectURL(url), 10000);
                       } catch (e) { onLibraryError(errMsg(e)); }
                     }}>Unduh WAV</button>
