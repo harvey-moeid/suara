@@ -1,7 +1,7 @@
 {
   "id": "/",
-  "name": "OmniVoice Studio",
-  "short_name": "OmniVoice",
+  "name": "MW Voice Studio",
+  "short_name": "MW Voice",
   "description": "Teks ke suara bahasa Indonesia dengan opsi clone suara.",
   "lang": "id",
   "dir": "ltr",

@@ -40,7 +40,7 @@ export function PwaBanner() {
       {pwa.canInstall && (
         <Alert
           tone="info"
-          title="Pasang OmniVoice di Android"
+          title="Pasang MW Voice di Android"
           action={
             <div className="flex gap-2">
               <Button variant="ghost" size="sm" onClick={dismissInstall}>

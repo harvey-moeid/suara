@@ -23,7 +23,7 @@ export function Topbar({ sectionLabel, quota, apiStatus, onLogout }: TopbarProps
       <div className="flex h-14 items-center gap-3 px-4 sm:px-6 lg:px-8">
         <div className="flex items-center gap-2 lg:hidden">
           <Logo size={28} decorative />
-          <span className="font-bold">OmniVoice</span>
+          <span className="font-bold">MW Voice Studio</span>
         </div>
         <p className="hidden text-sm font-medium text-muted lg:block">{sectionLabel}</p>
 

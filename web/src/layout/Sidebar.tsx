@@ -23,7 +23,7 @@ export function Sidebar({ view, resultsCount, quota, onLogout }: SidebarProps) {
       <div className="flex items-center gap-3 px-5 py-5">
         <Logo size={40} decorative />
         <div className="min-w-0">
-          <p className="truncate text-base font-bold leading-tight">OmniVoice</p>
+          <p className="truncate text-base font-bold leading-tight">MW Voice Studio</p>
           <p className="text-xs text-muted">Studio suara AI</p>
         </div>
       </div>
