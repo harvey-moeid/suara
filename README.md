@@ -1,4 +1,4 @@
-# OmniVoice Studio
+# MW Voice Studio
 
 Web teks ke suara bahasa Indonesia dengan opsi clone suara, memakai [OmniVoice](https://github.com/k2-fsa/OmniVoice) (model `k2-fsa/OmniVoice`).
 Hosting gratis: Cloudflare Worker + R2 + D1 dan CPU runner GitHub Actions. Tanpa GPU, jadi render berjalan sebagai **antrean asinkron** (menit, bukan real-time).
@@ -62,7 +62,7 @@ Catatan: efek tag dan elipsis pada bahasa Indonesia belum diuji dengan audio; de
 
 ## Aplikasi Android (PWA)
 
-OmniVoice Studio bisa dipasang di layar utama Android lewat Chrome. Tidak perlu Play Store.
+MW Voice Studio bisa dipasang di layar utama Android lewat Chrome. Tidak perlu Play Store.
 
 - **Pasang**: buka situs di Chrome Android, lalu ketuk **Pasang** pada banner di atas halaman, atau menu Chrome > **Instal aplikasi**. Aplikasi terbuka layar penuh tanpa bilah alamat. Tekan lama ikonnya untuk pintasan **Buat suara** dan **Hasil suara**.
 - **Offline**: cangkang aplikasi tersimpan, jadi aplikasi tetap terbuka tanpa sinyal. Membuat suara dan memutar hasil tetap butuh internet.
